@@ -1700,7 +1700,7 @@ class DownloadWorker:
 
             # Stream download with progress (using legacy SSL for compatibility)
             session = create_legacy_session()
-            response = session.get(
+            response = guarded_get(session,
                 job['url'],
                 headers=headers,
                 stream=True,
@@ -1740,7 +1740,7 @@ class DownloadWorker:
                 next_check_bytes = check_bytes_step
                 last_reported_progress = -1
 
-                resp = session.get(
+                resp = guarded_get(session,
                     job["url"],
                     headers=headers,
                     stream=True,
@@ -1785,7 +1785,7 @@ class DownloadWorker:
                 probe_headers = headers.copy()
                 probe_headers["Range"] = "bytes=0-0"
                 probe_headers["Accept-Encoding"] = "identity"
-                resp = session.get(
+                resp = guarded_get(session,
                     job["url"],
                     headers=probe_headers,
                     stream=True,
@@ -1850,7 +1850,7 @@ class DownloadWorker:
                         part_headers["Range"] = f"bytes={start}-{end}"
                         part_headers["Accept-Encoding"] = "identity"
 
-                        resp = session.get(
+                        resp = guarded_get(session,
                             job["url"],
                             headers=part_headers,
                             stream=True,
