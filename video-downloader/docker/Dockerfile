@@ -8,10 +8,12 @@
 
 # Pull ffmpeg/ffprobe from an upstream-pinned static build instead of apt.
 # Debian trixie ships 7.1.x and historically postpones backports for several
-# 2026 CVEs (e.g. CVE-2026-30997 / 30999 / 6385 in libavcodec & demuxers);
-# 8.1.1 covers them upstream. Static PIE binary = no shared-lib drift across
-# rebuilds. Multi-arch tag supports linux/amd64 + linux/arm64.
-FROM mwader/static-ffmpeg:8.1.1 AS ffmpeg
+# 2026 CVEs (e.g. CVE-2026-30997 / 30999 / 6385 in libavcodec & demuxers).
+# 9.1 is also built on Alpine 3.24.4, whose Brotli fixes CVE-2026-111497
+# (linked in statically through libjxl, so apt upgrades here cannot patch it).
+# Static PIE binary = no shared-lib drift across rebuilds. Multi-arch tag
+# supports linux/amd64 + linux/arm64.
+FROM mwader/static-ffmpeg:9.1 AS ffmpeg
 
 FROM python:3.11-slim
 
