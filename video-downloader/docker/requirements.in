@@ -40,9 +40,9 @@ mako==1.4.2
 # HTTP clients
 requests==2.33.1
 # Brotli decompression for requests
-brotli==1.2.0
+brotli==1.2.1
 # Browser-like HTTP client with TLS fingerprint impersonation (anti-bot bypass)
-curl_cffi==0.15.0
+curl_cffi==0.17.0
 # M3U8 parsing
 m3u8==6.0.0
 # Encryption (AES-128 for HLS)
