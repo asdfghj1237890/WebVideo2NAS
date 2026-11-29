@@ -1055,6 +1055,65 @@ def test_validate_url_safety_accepts_https():
         )
 
 
+_AMBIGUOUS_HOST_URLS = [
+    "https://169.254.169.254\\@public.example/x.m3u8",
+    "https://public.example\\@169.254.169.254/x.m3u8",
+    "https://ß.public.example/x.m3u8",  # looked up as ss., fetched from xn--zca.
+    "https://internal%2epublic.example/x.m3u8",
+    "https://127%2e0%2e0%2e1/x.m3u8",
+    "https://127.0.0.1./x.m3u8",
+    "https://192.168.1.1./x.m3u8",
+    "https://0x7f000001./x.m3u8",
+    "https://0x7f.1/x.m3u8",
+    "https://2130706433/x.m3u8",
+    "https://localhost./x.m3u8",
+    "https://localhost../x.m3u8",
+    "https://127.0.0.1../x.m3u8",
+    "https://a.localhost/x.m3u8",
+    "https://a.localhost./x.m3u8",
+]
+
+
+@pytest.mark.parametrize("url", _AMBIGUOUS_HOST_URLS)
+def test_validate_url_safety_rejects_ambiguous_hosts(monkeypatch, url):
+    """The lookup says public, but requests would connect somewhere else."""
+    monkeypatch.setattr(manifest_planner, "_shared_resolve_host_ips", lambda _h: ["8.8.8.8"])
+    with pytest.raises(ManifestPlanError, match="ambiguous"):
+        manifest_planner._validate_url_safety(url)
+
+
+@pytest.mark.parametrize("location", _AMBIGUOUS_HOST_URLS + [
+    "//169.254.169.254\\@public.example/x.m3u8",
+])
+def test_safe_fetch_rejects_redirect_to_ambiguous_host(monkeypatch, location):
+    monkeypatch.setattr(manifest_planner, "_shared_resolve_host_ips", lambda _h: ["8.8.8.8"])
+    session = MagicMock()
+    session.get.side_effect = [_FakeResp(302, {"Location": location})]
+    with pytest.raises(ManifestPlanError, match="ambiguous"):
+        manifest_planner._safe_fetch("https://public.example/a.m3u8", session=session)
+    assert session.get.call_count == 1
+
+
+@pytest.mark.parametrize("url", [
+    "https://public.example/a\\b.m3u8?name=c\\d",
+    "https://public.example/影片%2e.m3u8?q=ß",
+    "https://xn--fiq228c.example/a.m3u8",
+    "https://My_Host-1.public.example.:8443/a.m3u8",
+    "https://[2001:4860:4860::8888]:8443/a.m3u8",
+    "https://8.8.8.8/a.m3u8",
+    "https://[::ffff:8.8.8.8]/a.m3u8",
+    "https://1.2.3.4.example/a.m3u8",
+    "https://cdn1.example2.com/a.m3u8",
+    "https://notlocalhost/a.m3u8",
+    "https://localhost.example/a.m3u8",
+    "https://0xcdn.example/a.m3u8",
+    "https://cdn.0x7fz/a.m3u8",
+])
+def test_validate_url_safety_accepts_ordinary_hosts(monkeypatch, url):
+    monkeypatch.setattr(manifest_planner, "_shared_resolve_host_ips", lambda _h: ["8.8.8.8"])
+    manifest_planner._validate_url_safety(url)
+
+
 def test_safe_fetch_rejects_http_url_via_validate():
     """End-to-end: _safe_fetch calls _validate_url_safety which now
     refuses plain HTTP. No network call should happen."""

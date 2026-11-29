@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
+from shared.security import has_unambiguous_host
 from shared.security import is_ip_public as default_is_ip_public
 from shared.security import normalize_resolved_ips, resolve_host_ips as default_resolve_host_ips
 
@@ -170,6 +171,13 @@ def enforce_plan_url_safety(
             )
         if not parsed.hostname:
             raise HTTPException(status_code=422, detail=f"Plan URL has no host: {url[:120]}")
+        # Per URL, before the per-host dedup below can hide it behind an
+        # ordinary URL that urlparse gives the same hostname.
+        if not has_unambiguous_host(parsed):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Plan URL host not allowed (ambiguous): {url[:120]}",
+            )
         origins.setdefault(parsed.hostname.lower(), url)
 
     for host, sample_url in origins.items():

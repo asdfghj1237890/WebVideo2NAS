@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import socket
 from typing import Iterable
 from urllib.parse import urljoin, urlparse
@@ -56,6 +57,38 @@ def normalize_resolved_ips(values: Iterable) -> list[IpAddress]:
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECT_HOPS = 10
+
+# DNS names (IDNs in their xn-- form) and IPv4/IPv6 literals.
+_UNAMBIGUOUS_HOST = re.compile(r"[A-Za-z0-9._:-]+")
+# What browsers parse as an IPv4 address: "1.2.3.4.", "0x7f.1", "2130706433".
+_ENDS_IN_NUMBER = re.compile(r"(?:.*\.)?(?:[0-9]+|0x[0-9a-f]*)\.*", re.IGNORECASE)
+
+
+def has_unambiguous_host(parsed) -> bool:
+    """Whether every client reads the same host from this urlparse() result.
+
+    A host check is only worth something if the host it looked up is the one
+    the client connects to, so refuse the spellings they read differently:
+
+    - "https://10.0.0.1\\@public.example/": urlparse says public.example,
+      urllib3 and browsers end the authority at the backslash: 10.0.0.1.
+    - non-ASCII hosts: getaddrinfo looks "ß" up as "ss", requests and browsers
+      connect to "xn--zca".
+    - percent-encoded hosts: requests, libcurl and browsers decode "%2e".
+    - "127.0.0.1." and "a.localhost": browsers connect to loopback, the
+      resolver may ask DNS. Only plain dotted IPv4 is left unambiguous.
+    """
+    host = parsed.hostname or ""
+    if "\\" in parsed.netloc or not _UNAMBIGUOUS_HOST.fullmatch(host):
+        return False
+    if f".{host.rstrip('.')}".endswith(".localhost"):
+        return False
+    if ":" not in host and _ENDS_IN_NUMBER.fullmatch(host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    return True
 
 
 class SsrfBlocked(Exception):
@@ -123,9 +156,12 @@ def assert_host_allowed(url: str) -> None:
     """
     if not ssrf_guard_enabled():
         return
-    hostname = urlparse(url).hostname
+    parsed = urlparse(url)
+    hostname = parsed.hostname
     if not hostname:
         raise SsrfBlocked("Invalid URL host")
+    if not has_unambiguous_host(parsed):
+        raise SsrfBlocked("URL host not allowed")
     if hostname.lower() == "localhost":
         raise SsrfBlocked("URL host not allowed")
     try:
@@ -137,6 +173,15 @@ def assert_host_allowed(url: str) -> None:
     for ip in ips:
         if not is_ip_public(ip):
             raise SsrfBlocked("URL host not allowed")
+
+
+def _decode_location(location: str) -> str:
+    """Undo the latin-1 decoding of a raw UTF-8 Location header, the way
+    requests does when it follows redirects itself."""
+    try:
+        return location.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return location
 
 
 def guarded_get(
@@ -201,7 +246,7 @@ def guarded_get(
                         return _ScopedResponse(resp, scope)
                     scope.__exit__(None, None, None)
                 return resp
-            nxt = urljoin(current, location)
+            nxt = urljoin(current, _decode_location(location))
             try:
                 resp.close()
             except Exception:

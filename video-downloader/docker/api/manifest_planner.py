@@ -22,6 +22,7 @@ import m3u8 as _m3u8_lib
 from shared.parsers import dash as _dash_parser
 from shared.parsers.m3u8 import M3U8Parser
 from shared.parsers.dash import parse_mpd, MPDParseError, extract_all_mpd_urls
+from shared.security import has_unambiguous_host
 from shared.security import is_ip_public as _shared_is_ip_public
 from shared.security import resolve_host_ips as _shared_resolve_host_ips
 from shared.ssl import create_legacy_session
@@ -134,6 +135,8 @@ def _validate_url_safety(url: str) -> None:
     hostname = parsed.hostname
     if not hostname:
         raise ManifestPlanError(f"URL has no host: {url[:120]}")
+    if not has_unambiguous_host(parsed):
+        raise ManifestPlanError(f"URL host not allowed (ambiguous): {url[:120]}")
     if hostname.lower() in ("localhost", "ip6-localhost", "ip6-loopback"):
         raise ManifestPlanError(f"URL host {hostname!r} not allowed (localhost): {url[:120]}")
 
