@@ -15,8 +15,8 @@
 | Workflow | Trigger | 跑什麼 | 輸出 |
 |---|---|---|---|
 | **CI** | `push: main` / `pull_request: main` | 三個 job：python-unit / chrome-extension-unit / api-smoke | 紅或綠（PR merge gate） |
-| **Publish Docker image** | `push: main` 或 manual | build 多架構 image，push 到 GHCR with `latest` + `sha-...` | `ghcr.io/asdfghj1237890/webvideo2nas:latest` |
-| **Create Release** | `push: tags - v*.*.*` | 1) 重 build image (semver tag)，2) 打包 chrome-ext zip + docker zip，3) `gh release create` | GHCR `:vX.Y.Z` + `:X.Y` + `:X` + `:latest`，GitHub Release with 兩個 zip + auto changelog |
+| **Publish Docker image** | `push: main` 或 manual | build 多架構 image，push 到 GHCR with `main` + `sha-...`（不動 `latest`，見 §3） | `ghcr.io/asdfghj1237890/webvideo2nas:main` + `:sha-...` |
+| **Create Release** | `push: tags - v*.*.*` | 1) 重 build image (semver tag)，2) 打包 chrome-ext zip + docker zip，3) `gh release create` | GHCR `:X.Y.Z` + `:X.Y` + `:X` + `:latest`，GitHub Release with 兩個 zip + auto changelog |
 | **Generate labels** | `push: main` (label config 改動) | 同步 GitHub repo 的 issue labels | GH labels |
 
 ## 2. CI workflow 細節
