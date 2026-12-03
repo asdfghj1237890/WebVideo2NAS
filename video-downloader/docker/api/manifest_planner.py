@@ -154,6 +154,21 @@ def _validate_url_safety(url: str) -> None:
             )
 
 
+def _skip_redirect_body(response, *_args, **_kwargs):
+    """requests hook: leave a redirect's body unread.
+
+    With ``allow_redirects=False`` requests still reads the whole body of a
+    3xx response into memory (to compute ``response.next``), outside the
+    streamed size cap below. Nothing here needs that body, so the
+    connection is closed instead of drained.
+    """
+    if response.is_redirect:
+        response.raw.close()
+        response._content = b""
+        response._content_consumed = True
+    return response
+
+
 def _safe_fetch(
     url: str,
     headers: Optional[Dict] = None,
@@ -209,6 +224,7 @@ def _safe_fetch(
             timeout=timeout,
             allow_redirects=False,
             stream=True,
+            hooks={"response": _skip_redirect_body},
         )
 
         # Treat 30x as a redirect we must re-validate manually.

@@ -311,7 +311,23 @@ def is_trusted_for_captured_headers(
     base_host = (base.hostname or "").lower()
     if not target_host or not base_host:
         return False
+    # urlparse and HTTP clients end an authority at different places once it
+    # holds a backslash, so nothing about such a URL can be trusted.
+    if "\\" in target.netloc or "\\" in base.netloc:
+        return False
+    # The same authority reaches the same host, however a client reads it.
     if target.netloc.lower() == base.netloc.lower():
+        return True
+    # Anything else is compared on urlparse's reading, so both hosts must be
+    # read the same way by every client (no SSRF guard may be there to stop
+    # a disguised one).
+    if not (has_unambiguous_host(target) and has_unambiguous_host(base)):
+        return False
+    # An origin is scheme, host and port; a login in the URL is not part of it.
+    if (
+        target.netloc.rpartition("@")[2].lower()
+        == base.netloc.rpartition("@")[2].lower()
+    ):
         return True
     return target_host.endswith("." + base_host)
 

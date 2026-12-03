@@ -27,12 +27,13 @@ from job_strategy import JobKind, classify_job_kind
 from host_throttle import HostThrottleCancelled
 from shared.security import is_ip_public as _shared_is_ip_public
 from shared.security import guarded_get
+from shared.security import has_unambiguous_host
+from shared.security import ssrf_guard_enabled
 from shared.security import is_trusted_for_captured_headers
 from shared.security import redacted_headers_for_log as _shared_redacted_headers_for_log
 from shared.security import resolve_host_ips as _shared_resolve_host_ips
 from shared.security import SsrfBlocked
 from shared.security import scoped_captured_headers
-from shared.security import ssrf_guard_enabled
 
 # Configuration
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/m3u8_db")
@@ -315,7 +316,13 @@ def _scoped_worker_media_headers(
     try:
         from downloader import get_host_headers_for
 
-        host = urlparse(target_url).hostname or ""
+        parsed_target = urlparse(target_url)
+        # Operator headers belong to the host the client connects to. With a
+        # backslash in the authority, urlparse names a different one.
+        host = (
+            parsed_target.hostname or ""
+            if "\\" not in parsed_target.netloc else ""
+        )
         overrides = get_host_headers_for(host)
         if overrides:
             for override_name, override_value in overrides.items():
@@ -325,6 +332,105 @@ def _scoped_worker_media_headers(
     except ImportError:
         pass
     return scoped
+
+
+def _origin_referer(page_url: Optional[str]) -> Optional[str]:
+    """The Referer a browser sends a cross-origin host for ``page_url``.
+
+    Browsers default to strict-origin-when-cross-origin: scheme, host and
+    port of the page, no path or query.
+    """
+    try:
+        parsed = urlparse(page_url or "")
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not has_unambiguous_host(parsed):
+        return None
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}{f':{port}' if port else ''}/"
+
+
+def _foreign_referer_for(
+    target_url: str,
+    job_url: str,
+    referer: Optional[str],
+) -> Optional[str]:
+    """``referer`` if ``target_url`` is outside the job URL's boundary and a
+    browser would send it there (never from HTTPS down to HTTP)."""
+    if not referer or is_trusted_for_captured_headers(target_url, job_url):
+        return None
+    if referer.startswith("https:") and urlparse(target_url).scheme != "https":
+        return None
+    return referer
+
+
+def _direct_download_hop_headers(
+    captured: dict,
+    target_url: str,
+    job_url: str,
+    foreign_referer: Optional[str],
+) -> dict:
+    """Headers for one hop of a direct-download request.
+
+    Hosts outside the job URL's boundary get no captured credential, page
+    Referer or Origin. ``foreign_referer`` (origin-only) is added for them
+    once such a host has refused the request without it.
+    """
+    scoped = _scoped_worker_media_headers(captured, target_url, job_url)
+    referer = _foreign_referer_for(target_url, job_url, foreign_referer)
+    if referer and not _worker_header_present_ci(scoped, "Referer"):
+        scoped["Referer"] = referer
+    return scoped
+
+
+# Split a Cookie header on ";" outside double quotes.
+_COOKIE_PAIR_SPLIT_RE = re.compile(r';(?=(?:[^"]*"[^"]*")*[^"]*$)')
+
+
+def _cookie_pairs(header: str) -> list:
+    return [
+        pair.strip() for pair in _COOKIE_PAIR_SPLIT_RE.split(header)
+        if pair.strip()
+    ]
+
+
+def _cookie_name(pair: str) -> str:
+    return pair.partition("=")[0].strip()
+
+
+def _with_session_cookies(headers: dict, session, url: str) -> dict:
+    """Let cookies the session holds for ``url`` win over captured ones.
+
+    An explicit Cookie header stops requests from adding the session's own
+    cookies, so a cookie set by an earlier redirect hop would be lost. As a
+    browser would, send the session's cookies (in its order) and keep only
+    the captured ones whose names it does not have.
+    """
+    name = next(
+        (key for key in headers if str(key).strip().lower() == "cookie"),
+        None,
+    )
+    if name is None:
+        return headers  # requests adds the session's cookies by itself
+    import requests
+    from requests.cookies import get_cookie_header
+
+    held = get_cookie_header(
+        session.cookies, requests.Request("GET", url).prepare(),
+    )
+    if not held:
+        return headers
+    held_pairs = _cookie_pairs(held)
+    held_names = {_cookie_name(pair) for pair in held_pairs}
+    kept = [
+        pair for pair in _cookie_pairs(str(headers[name]))
+        if _cookie_name(pair) not in held_names
+    ]
+    headers[name] = "; ".join(kept + held_pairs)
+    return headers
 
 
 def _read_bounded_mpd_body(response) -> bytes:
@@ -1702,25 +1808,74 @@ class DownloadWorker:
             # Stream download with progress (using legacy SSL for compatibility)
             session = create_legacy_session()
 
-            def _direct_get(request_headers):
-                # With the guard on, guarded_get follows redirects itself and
-                # so loses the Cookie/Authorization stripping requests does on
-                # redirect; scope headers to the job URL instead. With it off,
-                # leave headers_for_url unset to keep the plain session.get.
-                scope_headers = None
-                if ssrf_guard_enabled():
-                    def scope_headers(target, captured):
-                        return _scoped_worker_media_headers(
-                            captured, target, job["url"],
-                        )
-                return guarded_get(
-                    session,
-                    job["url"],
-                    headers=request_headers,
-                    stream=True,
-                    timeout=30,
-                    headers_for_url=scope_headers,
+            # Set once a host outside the job URL's boundary refuses the
+            # request; from then on such hosts get an origin-only Referer.
+            foreign_referer = {"value": None}
+            page_referer = _origin_referer(
+                job.get('referer')
+                or next(
+                    (
+                        value for name, value in headers.items()
+                        if str(name).strip().lower() == "referer"
+                    ),
+                    None,
                 )
+                or job.get('source_page')
+            )
+            # Keep the redirect limit each mode had: requests' own without
+            # the guard, the guard's with it.
+            redirect_limit = (
+                {} if ssrf_guard_enabled()
+                else {"max_redirects": session.max_redirects}
+            )
+
+            def _direct_get(request_headers):
+                # guarded_get follows the redirects itself so that every hop
+                # is scoped to the job URL (and, with SSRF_GUARD on, checked).
+                def fetch(referer):
+                    hops = []
+
+                    def hop_headers(target, captured):
+                        scoped = _direct_download_hop_headers(
+                            captured, target, job["url"], referer,
+                        )
+                        if hops:
+                            scoped = _with_session_cookies(
+                                scoped, session, target,
+                            )
+                        hops.append(target)
+                        return scoped
+
+                    return guarded_get(
+                        session,
+                        job["url"],
+                        headers=request_headers,
+                        stream=True,
+                        timeout=30,
+                        headers_for_url=hop_headers,
+                        **redirect_limit,
+                    )
+
+                sent_with = foreign_referer["value"]
+                resp = fetch(sent_with)
+                if (
+                    resp.status_code in (401, 403)
+                    and sent_with is None
+                    and _foreign_referer_for(
+                        getattr(resp, "url", None) or job["url"],
+                        job["url"],
+                        page_referer,
+                    )
+                ):
+                    logger.info(
+                        f"Job {job_id}: redirect target refused the request "
+                        f"(HTTP {resp.status_code}); retrying with an "
+                        "origin-only Referer"
+                    )
+                    resp.close()
+                    foreign_referer["value"] = page_referer
+                    resp = fetch(page_referer)
+                return resp
 
             response = _direct_get(headers)
             response.raise_for_status()

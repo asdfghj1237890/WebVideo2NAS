@@ -226,17 +226,16 @@ def test_redirect_loop_fails_the_job(run):
     assert isinstance(run(adapter), security.SsrfBlocked)
 
 
-def test_guard_off_keeps_native_redirects_and_lan_sources(run):
-    """Default deployments: exactly what requests did before this fix."""
+def test_guard_off_still_follows_redirects_to_lan_sources(run):
+    """Default deployments reach LAN sources; the redirect target is scoped
+    like any other host."""
     adapter = _Adapter("http://192.168.1.10/file.mp4", total=1024)
 
     assert run(adapter, guard=False) == b"media"
 
     assert len(adapter.foreign) == 3
     for request in adapter.foreign:
-        assert "Cookie" not in request.headers
-        assert "Authorization" not in request.headers
-        assert request.headers["Referer"] == "https://site.example/watch?token=secret"
+        assert not CREDENTIALS & {name.lower() for name in request.headers}
 
 
 @pytest.mark.parametrize("guard", [True, False])
