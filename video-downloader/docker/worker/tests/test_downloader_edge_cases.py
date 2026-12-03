@@ -1877,8 +1877,7 @@ def test_invalid_aes_key_size_does_not_redownload_media_or_retry(
             "sequence": 0,
             "key": {"method": "AES-128", "uri": key_url, "iv": None},
         })
-    assert session.calls == [media_url, key_url]
-    assert media_response.closed is True
+    assert session.calls == [key_url]
     assert key_response.closed is True
     assert downloader.failed_segments == []
 

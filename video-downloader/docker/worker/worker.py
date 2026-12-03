@@ -2545,6 +2545,7 @@ class DownloadWorker:
             TransportThrottleAbort,
             classify_failures,
             explain_failures,
+            summarize_http_statuses,
         )
         from ffmpeg_wrapper import merge_segments
         from ssl_adapter import create_impersonated_session
@@ -2786,6 +2787,8 @@ class DownloadWorker:
             progress_state = {"next_check_time": time.monotonic() + check_interval_sec,
                               "last_reported_progress": -1}
 
+            min_success_ratio = float(os.getenv('MIN_SEGMENT_SUCCESS_RATIO', '0.9'))
+
             def progress_callback(completed, total):
                 if self.is_job_cancelled(job_id):
                     logger.info(f"Job {job_id} was cancelled during segment download, aborting")
@@ -2818,6 +2821,13 @@ class DownloadWorker:
                 #     the bucket is BOTH non-trivial in absolute count AND
                 #     >=70% of all failures, so we don't false-positive on
                 #     a small playlist with a couple of unlucky timeouts.
+                #     http_auth additionally needs the job to be lost: too much
+                #     failed for MIN_SEGMENT_SUCCESS_RATIO already. A playlist
+                #     with refused segments anywhere, or refused for a while at
+                #     the start, still completes if it can. With transport
+                #     failures in the mix the refusals may be a per-IP throttle,
+                #     so the single-connection retry gets a chance first (there
+                #     the same signal simply ends the job).
                 failed_count = len(downloader.failed_segments)
                 if failed_count > 5:
                     counts = classify_failures(downloader.failed_segments)
@@ -2835,13 +2845,23 @@ class DownloadWorker:
                             "page and retrying."
                         )
 
-                    if _dominant(counts['http_auth']):
+                    job_is_lost = (total - failed_count) / total < min_success_ratio
+                    if _dominant(counts['http_auth']) and job_is_lost:
                         logger.error(f"HTTP 401/403/474 dominant: {counts['http_auth']}/{failed_count} failures")
-                        raise Exception(
+                        statuses = summarize_http_statuses(downloader.failed_segments)
+                        message = (
                             f"Download aborted: {counts['http_auth']}/{failed_count} segments failed with "
                             "HTTP 401/403/474 errors (URL/token expired or blocked). "
                             "Refresh the source page and retry."
+                            + (f" Seen: {statuses}." if statuses else "")
                         )
+                        if counts['transport']:
+                            raise TransportThrottleAbort(
+                                message,
+                                transport_count=counts['transport'],
+                                total_failures=failed_count,
+                            )
+                        raise Exception(message)
 
                     if _dominant(counts['transport']):
                         logger.error(f"Transport errors dominant: {counts['transport']}/{failed_count} failures (curl timeouts/RSTs)")
@@ -2884,7 +2904,11 @@ class DownloadWorker:
                     raise throttle_err
 
             if not segment_files:
-                raise Exception("No segments downloaded successfully")
+                explanation = explain_failures(downloader.failed_segments)
+                raise Exception(
+                    "No segments downloaded successfully"
+                    + (f". {explanation}" if explanation else "")
+                )
 
             # Refuse to ship a stub file made from a tiny fraction of segments.
             # Anti-leech CDNs often return a few tokens worth of segments and 401 the rest;
@@ -2894,7 +2918,6 @@ class DownloadWorker:
             # token expired" string that was misleading whenever the real cause was
             # per-IP throttle (transport errors).
             total_segments = len(downloader.segments)
-            min_success_ratio = float(os.getenv('MIN_SEGMENT_SUCCESS_RATIO', '0.9'))
             if total_segments > 0 and len(segment_files) / total_segments < min_success_ratio:
                 explanation = explain_failures(downloader.failed_segments) or \
                     "Check worker logs for per-segment errors."

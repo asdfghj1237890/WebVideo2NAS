@@ -206,6 +206,39 @@ class RequiredSegmentFailed(RuntimeError):
     """A downloader configured for all-or-nothing output lost one segment."""
 
 
+# The server answered and refused us. 404 (gone) and 429/5xx (struggling) say
+# nothing about headers or tokens, so they are deliberately not in here.
+HTTP_REFUSAL_STATUSES = frozenset({401, 403, 474})
+
+
+class SegmentRejected(ValueError):
+    """No Referer strategy produced media.
+
+    `answered` is False when at least one strategy failed without a complete
+    response (a stream error, say), so nothing is known about that strategy.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        http_status: Optional[int] = None,
+        answered: bool = False,
+    ):
+        super().__init__(message)
+        self.http_status = http_status
+        self.answered = answered
+
+
+class AesKeyRejected(RuntimeError):
+    """The key endpoint kept answering with an HTTP error status."""
+
+    http_resource = "key"
+
+    def __init__(self, http_status: int):
+        super().__init__(f"AES-128 key request rejected: HTTP {http_status}")
+        self.http_status = http_status
+
+
 def _validate_single_byte_content_range(
     headers,
     *,
@@ -612,14 +645,36 @@ def classify_failures(failed_segments: List[Dict]) -> Dict[str, int]:
     """Count failures by category. Returns dict with all 5 keys (zero-filled).
 
     `failed_segments` is the SegmentDownloader.failed_segments list — each
-    item is `{'segment': ..., 'error': str}`. None / empty input returns
-    all zeros.
+    item is `{'segment': ..., 'error': str}`, plus `'http_status'` when the
+    answers to every strategy are known. That decides the bucket on its own:
+    matching text would also find "403" inside a byte count or a summary of
+    mixed statuses. None / empty input returns all zeros.
     """
     counts = {k: 0 for k in _FAILURE_CATEGORIES}
     for item in failed_segments or []:
-        category = _classify_failure(item.get('error', ''))
+        if 'http_status' not in item:
+            category = _classify_failure(item.get('error', ''))
+        elif item['http_status'] in HTTP_REFUSAL_STATUSES:
+            category = 'http_auth'
+        else:
+            category = 'other'
         counts[category] = counts.get(category, 0) + 1
     return counts
+
+
+def summarize_http_statuses(failed_segments: List[Dict]) -> str:
+    """"HTTP 403 x5, AES-128 key HTTP 403 x2", or "" when none were recorded."""
+    seen: Dict[str, int] = {}
+    for item in failed_segments or []:
+        status = item.get('http_status')
+        if status is not None:
+            prefix = 'AES-128 key ' if item.get('http_resource') == 'key' else ''
+            label = f"{prefix}HTTP {status}"
+            seen[label] = seen.get(label, 0) + 1
+    return ", ".join(
+        f"{label} x{count}"
+        for label, count in sorted(seen.items(), key=lambda kv: -kv[1])
+    )
 
 
 def explain_failures(failed_segments: List[Dict]) -> str:
@@ -636,6 +691,7 @@ def explain_failures(failed_segments: List[Dict]) -> str:
     if failed == 0:
         return ""
 
+    statuses = summarize_http_statuses(failed_segments)
     sorted_modes = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
     top_mode, top_count = sorted_modes[0]
 
@@ -652,6 +708,7 @@ def explain_failures(failed_segments: List[Dict]) -> str:
                 f"{top_count}/{failed} segments failed with HTTP 401/403/474 — "
                 f"CDN auth token likely expired. Refresh the source page in the "
                 f"browser and retry."
+                + (f" Seen: {statuses}." if statuses else "")
             )
         if top_mode == 'anti_hotlink':
             return (
@@ -668,6 +725,8 @@ def explain_failures(failed_segments: List[Dict]) -> str:
 
     # Mixed or 'other' dominant — give a breakdown instead of a wrong recommendation
     breakdown = ", ".join(f"{k}={v}" for k, v in sorted_modes if v > 0)
+    if statuses:
+        breakdown += f"; {statuses}"
     return f"Mixed failure modes ({breakdown}). Check worker logs for per-segment errors."
 
 # Common file magic bytes for detecting anti-hotlink responses
@@ -725,6 +784,12 @@ class SegmentDownloader:
         self.downloaded_count = 0
         self.total_segments = len(segments)
         self.failed_segments = []
+
+        # Name of the last strategy that produced media, or None while nothing
+        # has. Unlike working_referer_strategy it survives a later rejection.
+        self.last_good_strategy: Optional[str] = None
+        # Key URL -> attempts that already failed in the round now running.
+        self._key_round_attempts: Dict[str, int] = {}
 
         # Codex review #6: track which hosts this downloader has actually
         # touched, so we can clear their _adaptive_delay reservations on
@@ -923,31 +988,95 @@ class SegmentDownloader:
             logger.warning(f"Decryption failed for segment {segment_index}: {e}")
             return data  # Return original data if decryption fails
 
+    def _fetch_key_with_retries(self, key_url: str) -> bytes:
+        """Fetch one key, doing the retries for every segment waiting on it.
+
+        Runs in the single-flight owner and is the only retry loop a key has,
+        so a key that cannot be had costs one budget per round of waiting
+        segments instead of one per segment. The outcome is not kept for later
+        rounds: a refusal that lasts a little longer than the budget must cost
+        the segments that waited for it, not every segment that shares the key.
+
+        A refusal gets one retry more than anything else. Segments used to
+        re-download their body between key attempts, and that time was part of
+        how long a transient refusal could last.
+
+        The last retry of a refused key tries every Referer set again. The
+        first probe may have met a refusal that has ended since, and settled
+        the host on the one header set that the server never takes.
+        """
+        attempt = 0
+        reprobe = False
+        while True:
+            try:
+                if reprobe:
+                    return self._reprobe_key_headers(key_url)
+                return self._fetch_key_bytes_uncached(key_url)
+            except NonRetryableKeyResourceError:
+                raise
+            except _HOST_THROTTLE_ERRORS:
+                raise
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    raise
+                status = getattr(exc, "http_status", None)
+                retries = self.max_retries
+                if retries and status in HTTP_REFUSAL_STATUSES:
+                    retries += 1
+                logger.warning(
+                    f"AES-128 key fetch failed (attempt {attempt + 1}): {exc}"
+                )
+                if attempt >= retries:
+                    if status is not None:
+                        raise AesKeyRejected(status) from exc
+                    # Keep the type and text: failures are classified by them.
+                    exc.key_retries_spent = True
+                    raise
+            with self._key_cache_lock:
+                self._key_round_attempts[key_url] = attempt + 1
+            base = 2 ** attempt
+            if self._stop_event.wait(base + random.uniform(0, base)):
+                raise RuntimeError("AES-128 key retry cancelled")
+            attempt += 1
+            reprobe = attempt == retries and status in HTTP_REFUSAL_STATUSES
+
     def _get_key_bytes(self, key_url: str) -> bytes:
         """Fetch/cache AES-128 key bytes with one in-flight GET per URL."""
-        with self._key_cache_lock:
-            cached = self._key_cache.get(key_url)
-            if cached is not None:
-                return cached
-            cached_failure = self._key_failure_cache.get(key_url)
-            if cached_failure is not None:
-                raise NonRetryableKeyResourceError(cached_failure)
-            future = self._key_inflight.get(key_url)
-            owner = future is None
+        while True:
+            with self._key_cache_lock:
+                cached = self._key_cache.get(key_url)
+                if cached is not None:
+                    return cached
+                cached_failure = self._key_failure_cache.get(key_url)
+                if cached_failure is not None:
+                    raise NonRetryableKeyResourceError(cached_failure)
+                future = self._key_inflight.get(key_url)
+                owner = future is None
+                if owner:
+                    future = Future()
+                    self._key_inflight[key_url] = future
+                joined_late = self._key_round_attempts.get(key_url, 0) > 0
             if owner:
-                future = Future()
-                self._key_inflight[key_url] = future
-
-        if not owner:
-            while True:
-                try:
-                    return future.result(timeout=0.1)
-                except FutureTimeoutError:
-                    if self._stop_event.is_set():
-                        raise RuntimeError("AES-128 key fetch wait cancelled")
+                break
+            try:
+                while True:
+                    try:
+                        return future.result(timeout=0.1)
+                    except FutureTimeoutError:
+                        if self._stop_event.is_set():
+                            raise RuntimeError("AES-128 key fetch wait cancelled")
+            except Exception as exc:
+                spent = isinstance(exc, AesKeyRejected) or getattr(
+                    exc, "key_retries_spent", False,
+                )
+                # Joined after the round had already failed at least once:
+                # this segment has not had a full budget yet. Give it a round
+                # of its own, as it would have had on its own.
+                if not (spent and joined_late):
+                    raise
 
         try:
-            key = self._fetch_key_bytes_uncached(key_url)
+            key = self._fetch_key_with_retries(key_url)
             with self._key_cache_lock:
                 self._key_cache[key_url] = key
             future.set_result(key)
@@ -962,10 +1091,11 @@ class SegmentDownloader:
             with self._key_cache_lock:
                 if self._key_inflight.get(key_url) is future:
                     self._key_inflight.pop(key_url, None)
+                self._key_round_attempts.pop(key_url, None)
 
     # Statuses that mean "these headers were refused". 429/5xx and transport
     # errors mean the host is struggling, so they never trigger a second try.
-    _KEY_HEADER_REJECTION_STATUSES = frozenset({401, 403, 474})
+    _KEY_HEADER_REJECTION_STATUSES = HTTP_REFUSAL_STATUSES
 
     def _key_headers_for_hop(self, target_url: str, headers: Dict) -> Dict:
         """Scope key headers for one hop, generating a Referer only if needed.
@@ -1054,6 +1184,29 @@ class SegmentDownloader:
             finally:
                 probe_lock.release()
         return self._fetch_key_once(key_url, dict(candidates)[chosen])
+
+    def _reprobe_key_headers(self, key_url: str) -> bytes:
+        """Try every header set for one refused key once more.
+
+        The host's choice changes only when a set works. A key that stays
+        refused must not move a host off a choice that works for its other
+        keys, so nothing shared is touched before that.
+        """
+        key_host = urlparse(key_url).hostname or ""
+        candidates = self._key_header_candidates(key_url)
+        rejection = None
+        for name, headers in candidates:
+            try:
+                key = self._fetch_key_once(key_url, headers)
+            except _KeyHeadersRejected as exc:
+                rejection = exc
+                continue
+            if len(candidates) > 1:
+                if self._key_strategy_by_host.get(key_host) != name:
+                    logger.info(f"Found working key Referer strategy: {name}")
+                self._key_strategy_by_host[key_host] = name
+            return key
+        raise rejection
 
     def _key_probe_lock_for(self, key_host: str) -> threading.Lock:
         """The lock that serializes header probing for one key host."""
@@ -1181,6 +1334,13 @@ class SegmentDownloader:
         except _TRANSPORT_ERRORS:
             if not self._single_mode:
                 _adaptive_delay.report_failure(key_host)
+            raise
+        except Exception as exc:
+            # Tag instead of wrapping: callers match on the exception's type.
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and status >= 400:
+                exc.http_status = status
+                exc.http_resource = "key"
             raise
         finally:
             if response is not None:
@@ -1540,6 +1700,7 @@ class SegmentDownloader:
         index: int,
         byte_range: Optional[Dict] = None,
         memory_lease: Optional[_BufferLease] = None,
+        answers: Optional[List[int]] = None,
     ) -> Optional[bytes]:
         """
         Try downloading a segment with specific headers.
@@ -1549,7 +1710,8 @@ class SegmentDownloader:
             None when an HTTP response was received but indicates an
             application-level rejection (4xx/5xx, 474, anti-hotlink image,
             HTML/JSON block page, body too small). Caller should try a
-            different Referer/Origin strategy.
+            different Referer/Origin strategy. The status of every complete
+            answer is appended to `answers`, so it is not lost with the None.
 
         Raises:
             Transport errors (Timeout, ConnectionError, etc. — see
@@ -1637,6 +1799,9 @@ class SegmentDownloader:
                     logger.info(
                         f"Response set cookie names: {sorted(response.cookies.keys())}"
                     )
+
+                if answers is not None:
+                    answers.append(response.status_code)
 
                 if response.status_code == 474:
                     logger.debug(f"Segment {index} got 474 error with current headers")
@@ -1813,6 +1978,12 @@ class SegmentDownloader:
                 # adaptive-delay counter either way (those errors are
                 # ambiguous w.r.t. "host is throttling vs token expired").
                 logger.debug(f"Segment {index} download attempt failed (HTTP/app level): {e}")
+                if (
+                    answers is not None
+                    and response is not None
+                    and response.status_code < 400
+                ):
+                    answers.pop()  # died while reading the body: not an answer
                 return None
         finally:
             if response is not None:
@@ -1826,7 +1997,8 @@ class SegmentDownloader:
     def download_segment(
         self, 
         segment: Dict, 
-        retry_count: int = 0
+        retry_count: int = 0,
+        sweep_rejected: bool = False,
     ) -> Optional[str]:
         """
         Download a single segment with multiple Referer strategies
@@ -1834,6 +2006,9 @@ class SegmentDownloader:
         Args:
             segment: Segment info dict with 'url', 'index'
             retry_count: Current retry attempt
+            sweep_rejected: True once the server has answered and rejected
+                every Referer strategy for this segment. Retries between that
+                sweep and the last attempt then send one request, not all.
         
         Returns:
             Path to downloaded file or None if failed
@@ -1856,8 +2031,20 @@ class SegmentDownloader:
                 logger.info(f"Segment download headers: {_redacted_headers_for_log(self.headers)}")
                 logger.info(f"First segment URL: {url}")
             
+            # Get the key before the body: a key we cannot have makes the body
+            # useless, and each retry would download it again.
+            key_bytes = None
+            segment_key = segment.get("key") if isinstance(segment, dict) else None
+            if segment_key and isinstance(segment_key, dict) and segment_key.get("method") == "AES-128":
+                key_url = segment_key.get("uri")
+                if not key_url:
+                    raise ValueError("Encrypted segment missing key URI")
+                key_bytes = self._get_key_bytes(key_url)
+
             content = None
             used_strategy = None
+            answers: List[int] = []
+            strategies_tried = 0
             
             # If we already found a working strategy, use it directly
             if self.working_referer_strategy and retry_count == 0:
@@ -1912,6 +2099,9 @@ class SegmentDownloader:
             # If no working strategy yet, or it failed, try all strategies
             if content is None:
                 strategies = self._get_referer_strategies(url)
+                if sweep_rejected and retry_count < self.max_retries:
+                    strategies = self._retry_probe_strategies(strategies)
+                strategies_tried = len(strategies)
                 
                 for strategy in strategies:
                     # Check if stop was requested between strategy attempts
@@ -1953,10 +2143,12 @@ class SegmentDownloader:
                         index,
                         byte_range=segment.get("byte_range"),
                         memory_lease=memory_lease,
+                        answers=answers,
                     )
                     
                     if content:
                         used_strategy = strategy['name']
+                        self.last_good_strategy = strategy['name']
                         # Remember this strategy for future segments
                         if self.working_referer_strategy is None:
                             logger.info(f"Found working Referer strategy: {strategy['name']}")
@@ -1974,9 +2166,7 @@ class SegmentDownloader:
             # it loses no unique attempt and ensures every same-host request participates
             # in pacing.
             if content is None:
-                raise ValueError(
-                    f"All Referer strategies returned no content for segment {index}"
-                )
+                raise self._segment_rejection(answers, strategies_tried)
 
             # Always check for obvious block/HTML responses BEFORE decryption.
             # If we decrypt first, block pages become random bytes and may slip through.
@@ -1985,12 +2175,7 @@ class SegmentDownloader:
                 raise ValueError(reason)
             
             # Decrypt (supports per-segment rotating keys via segment['key'])
-            segment_key = segment.get("key") if isinstance(segment, dict) else None
-            if segment_key and isinstance(segment_key, dict) and segment_key.get("method") == "AES-128":
-                key_url = segment_key.get("uri")
-                if not key_url:
-                    raise ValueError("Encrypted segment missing key URI")
-                key_bytes = self._get_key_bytes(key_url)
+            if key_bytes is not None:
                 content = self._decrypt_segment_with_key(
                     content,
                     index,
@@ -2073,6 +2258,12 @@ class SegmentDownloader:
                 })
                 return None
 
+            if isinstance(e, AesKeyRejected) or getattr(e, 'key_retries_spent', False):
+                # The key already had its retries; more here would only
+                # multiply them by the number of segments.
+                self._record_failure(segment, e)
+                return None
+
             # Check if stop was requested before retrying
             if self._stop_event.is_set():
                 logger.debug(f"Segment {index} retry cancelled - stop requested")
@@ -2096,13 +2287,65 @@ class SegmentDownloader:
             if retry_count < self.max_retries:
                 base = 2 ** retry_count
                 time.sleep(base + random.uniform(0, base))
-                return self.download_segment(segment, retry_count + 1)
+                return self.download_segment(
+                    segment,
+                    retry_count + 1,
+                    sweep_rejected or getattr(e, 'answered', False),
+                )
             else:
                 logger.error(f"Segment {index} failed after {self.max_retries} attempts")
-                self.failed_segments.append({'segment': segment, 'error': err_str})
+                self._record_failure(segment, e)
                 return None
         finally:
             memory_lease.release()
+
+    def _retry_probe_strategies(self, strategies: List[Dict]) -> List[Dict]:
+        """The one strategy worth a request while a refusal may be transient.
+
+        The one that last produced media, taken by name from this URL's own
+        list: values such as segment_domain are built from the URL itself.
+        """
+        for strategy in strategies:
+            if strategy['name'] == self.last_good_strategy:
+                return [strategy]
+        return strategies[:1]
+
+    @staticmethod
+    def _segment_rejection(answers: List[int], tried: int) -> SegmentRejected:
+        """Explain a sweep in which no strategy produced media.
+
+        More than half of the strategies must agree before this counts as a
+        refusal. One odd answer (a mobile-only 404, a block page) must not
+        hide four 403s, and one stray 403 must not turn an outage into an
+        expired token.
+        """
+        answered = len(answers) == tried
+        statuses = [status for status in answers if status >= 400]
+        if not statuses:
+            return SegmentRejected(
+                "All Referer strategies returned no content", answered=answered,
+            )
+        refusals = [s for s in statuses if s in HTTP_REFUSAL_STATUSES]
+        if len(refusals) * 2 > tried:
+            candidates = refusals
+        else:
+            candidates = [s for s in statuses if s not in HTTP_REFUSAL_STATUSES]
+        seen = ", ".join(
+            f"HTTP {status} x{statuses.count(status)}"
+            for status in sorted(set(statuses))
+        )
+        return SegmentRejected(
+            f"All Referer strategies were rejected ({seen})",
+            max(candidates, key=candidates.count) if candidates else None,
+            answered,
+        )
+
+    def _record_failure(self, segment: Dict, error: Exception) -> None:
+        failure = {'segment': segment, 'error': str(error)}
+        if isinstance(error, SegmentRejected) or hasattr(error, 'http_status'):
+            failure['http_status'] = error.http_status
+            failure['http_resource'] = getattr(error, 'http_resource', 'segment')
+        self.failed_segments.append(failure)
     
     def download_all(
         self, 

@@ -116,7 +116,8 @@ for each segment:
 
 - **MIN_SEGMENT_SUCCESS_RATIO** 預設 0.9 ([worker.py:1188](../../video-downloader/docker/worker/worker.py:1188))。任何時候成功率 < 90% 整個 job abort，避免拼出 stub mp4
 - **anti-hotlink 早 fail**：當前 5 個失敗都是 PNG/JPEG/etc，整批 abort（不 retry — retry 也是同樣 PNG）
-- **HTTP 401/403/474 計數**：> 20 整批 abort，視為 token 過期
+- **HTTP 401/403/474**：失敗 > 5 段、其中 ≥ 70% 是這類狀態，而且已低於 MIN_SEGMENT_SUCCESS_RATIO → 整批 abort、不重排（同時有傳輸失敗時先交給單連線模式一次）。還有機會完成的工作不會被中止
+- **被拒時的重試**：segment 先試完所有 Referer 策略；中間的重試只送 1 個請求，最後一次再試完整一輪。AES key 在 segment 之前抓，重試由單飛擁有者統一做，同一輪等待的 segment 共用一份額度；晚加入的 segment 另有一輪。傳輸錯誤（`_TRANSPORT_ERRORS`）不切換策略
 
 `encryption_key=None` 跟 `encryption_iv=None` 是傳給 SegmentDownloader 的參數 — 因為 per-segment 的 key 已經在 segment dict 裡。底層解密會優先看 segment.key，沒有才 fallback 到 downloader 級的（legacy path）。
 
