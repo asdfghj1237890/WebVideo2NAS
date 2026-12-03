@@ -1242,7 +1242,14 @@ class SegmentDownloader:
     def _headers_for_target(self, headers: Dict, target_url: str) -> Dict:
         """Scope captured credentials, then apply explicit host overrides."""
         scoped = self._captured_headers_for_target(headers, target_url)
-        host = urlparse(target_url).hostname or ""
+        parsed_target = urlparse(target_url)
+        # Operator headers belong to the host the client connects to. With a
+        # backslash in the authority urlparse and requests read different
+        # hosts, so none is applied.
+        host = (
+            parsed_target.hostname or ""
+            if "\\" not in parsed_target.netloc else ""
+        )
         host_overrides = get_host_headers_for(host)
         if host_overrides:
             # Dict keys are case-sensitive but HTTP field names are not.
@@ -1270,8 +1277,15 @@ class SegmentDownloader:
         target_url: str,
         headers: Dict,
     ) -> Dict:
-        generated_referer = _get_header_ci(headers, "Referer")
-        generated_origin = _get_header_ci(headers, "Origin")
+        # ``headers`` were built for the first URL, possibly from a strategy
+        # cached on another segment, so their Referer/Origin may be the
+        # captured page. Outside the captured-header boundary only a
+        # generated value may stand in for them; every hop decides anew.
+        generated_referer, generated_origin = self._generated_referer_pair(
+            target_url,
+            _get_header_ci(headers, "Referer"),
+            _get_header_ci(headers, "Origin"),
+        )
         scoped = self._headers_for_target(headers, target_url)
         if (
             self.referer_trust_base
@@ -1288,6 +1302,30 @@ class SegmentDownloader:
             if generated_origin and "origin" not in present:
                 scoped["Origin"] = generated_origin
         return scoped
+
+    def _generated_referer_pair(
+        self,
+        target_url: str,
+        referer: Optional[str],
+        origin: Optional[str],
+    ) -> tuple:
+        """Swap a Referer/Origin made for another URL for generated ones.
+
+        Each field that was set becomes the final playlist's, so a field that
+        was absent is never invented. The one value passed through is the
+        target's own origin (segment_domain), which tells the target nothing.
+        """
+        target = urlparse(target_url)
+        own_origin = f"{target.scheme}://{target.netloc}"
+        playlist_origin = None
+        if self.m3u8_url:
+            playlist = urlparse(self.m3u8_url)
+            playlist_origin = f"{playlist.scheme}://{playlist.netloc}"
+        if referer and referer != own_origin + "/":
+            referer = self.m3u8_url
+        if origin and origin != own_origin:
+            origin = playlist_origin
+        return referer, origin
 
     def _decrypt_segment_with_key(
         self,

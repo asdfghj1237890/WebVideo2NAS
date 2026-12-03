@@ -2370,6 +2370,563 @@ def test_redirect_replaces_per_host_override_instead_of_forwarding_it(
     assert "cdn-one" not in repr(session.calls[1][1])
 
 
+# --- captured Referer/Origin never leave the captured-header boundary -------
+#
+# source.example is the job's own host and may see the captured page URL.
+# media.cdn.example served the final manifest, so it may only see a Referer
+# generated from that manifest URL (docs/THREAT_MODEL.md section 2.1).
+
+_PAGE = "https://source.example/watch?token=secret"
+_CAPTURED = {
+    "Cookie": "sid=secret",
+    "Authorization": "Bearer captured",
+    "Referer": _PAGE,
+    "Origin": "https://source.example",
+    "User-Agent": "browser",
+}
+_CDN_ORIGIN = "https://media.cdn.example"
+_MANIFESTS = {
+    "hls": (f"{_CDN_ORIGIN}/v/index.m3u8?sig=1", "ts"),
+    "dash": (f"{_CDN_ORIGIN}/v/stream.mpd?sig=1", "m4s"),
+}
+
+
+def _split_boundary_downloader(
+    monkeypatch, tmp_path, kind="hls", *, redirects=None, refuse=None,
+    captured=None,
+):
+    """A downloader whose manifest moved from source.example to the CDN.
+
+    ``redirects`` maps a URL to its Location. ``refuse(url, headers)`` returns
+    True when that request should get a 403. ``calls`` lists every request.
+    """
+    import downloader as downloader_mod
+
+    monkeypatch.setattr(downloader_mod, "_HOST_HEADERS_BY_HOST", {})
+    payload = {
+        "hls": _make_valid_ts_sample(), "dash": _make_fmp4_segment(b"moof"),
+    }[kind]
+    calls = []
+
+    class _Session:
+        def get(self, url, headers=None, **_kwargs):
+            headers = dict(headers or {})
+            calls.append((url, headers))
+            if url in (redirects or {}):
+                return _FakeResponse(
+                    status_code=302, headers={"location": redirects[url]},
+                )
+            if refuse is not None and refuse(url, headers):
+                return _FakeResponse(status_code=403)
+            body = b"\x22" * 16 if url.endswith(".key") else payload
+            return _FakeResponse(status_code=200, content=body)
+
+    manifest_url = _MANIFESTS[kind][0]
+    downloader = SegmentDownloader(
+        segments=[],
+        output_dir=str(tmp_path),
+        headers=dict(_CAPTURED if captured is None else captured),
+        m3u8_url=manifest_url,
+        header_trust_base="https://source.example/start",
+        referer_trust_base=manifest_url,
+        session=_Session(),
+        max_retries=0,
+    )
+    return downloader, calls
+
+
+def _download(downloader, *urls):
+    return [
+        downloader.download_segment({"url": url, "index": index}) is not None
+        for index, url in enumerate(urls)
+    ]
+
+
+def _without_user_agent(headers):
+    return {
+        name: value for name, value in headers.items()
+        if name.lower() != "user-agent"
+    }
+
+
+@pytest.mark.parametrize("ssrf_guard", ["false", "true"])
+@pytest.mark.parametrize("kind", ["hls", "dash"])
+def test_segment_redirect_to_cdn_replaces_page_referer_with_manifest(
+    monkeypatch, tmp_path, kind, ssrf_guard,
+):
+    import ipaddress
+    import shared.security as security_mod
+
+    monkeypatch.setenv("SSRF_GUARD", ssrf_guard)
+    monkeypatch.setattr(
+        security_mod, "resolve_host_ips",
+        lambda _host: [ipaddress.ip_address("8.8.8.8")],
+    )
+    manifest_url, ext = _MANIFESTS[kind]
+    first = f"https://source.example/0.{ext}"
+    final = f"{_CDN_ORIGIN}/v/0.{ext}"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, kind, redirects={first: final},
+    )
+
+    assert _download(downloader, first) == [True]
+    assert calls == [
+        (first, _CAPTURED),
+        (final, {
+            "User-Agent": "browser",
+            "Referer": manifest_url,
+            "Origin": _CDN_ORIGIN,
+        }),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["hls", "dash"])
+def test_strategy_cached_on_trusted_host_hides_page_referer_from_cdn(
+    monkeypatch, tmp_path, kind,
+):
+    manifest_url, ext = _MANIFESTS[kind]
+    first = f"https://source.example/0.{ext}"
+    second = f"{_CDN_ORIGIN}/v/1.{ext}"
+    downloader, calls = _split_boundary_downloader(monkeypatch, tmp_path, kind)
+
+    assert _download(downloader, first, second) == [True, True]
+    assert downloader.working_referer_strategy["name"] == "source_page"
+    # Two segments, two requests: the cached strategy is still reused.
+    assert calls == [
+        (first, _CAPTURED),
+        (second, {
+            "User-Agent": "browser",
+            "Referer": manifest_url,
+            "Origin": _CDN_ORIGIN,
+        }),
+    ]
+
+
+@pytest.mark.parametrize("ssrf_guard", ["false", "true"])
+def test_cached_page_referer_reaches_a_trusted_host_behind_a_foreign_hop(
+    monkeypatch, tmp_path, ssrf_guard,
+):
+    """A cached strategy is scoped per hop, not once for the first URL: the
+    foreign redirector sees nothing captured, and the trusted host it sends
+    the request back to still gets the page Referer it requires."""
+    import ipaddress
+    import shared.security as security
+
+    monkeypatch.setenv("SSRF_GUARD", ssrf_guard)
+
+    monkeypatch.setattr(
+        security, "resolve_host_ips",
+        lambda _host: [ipaddress.ip_address("8.8.8.8")],
+    )
+    first = "https://source.example/0.ts"
+    foreign = "https://foreign.example/1.ts"
+    back = "https://source.example/v/1.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects={foreign: back},
+        refuse=lambda url, headers: (
+            url.startswith("https://source.example/")
+            and headers.get("Referer") != _PAGE
+        ),
+    )
+
+    assert _download(downloader, first, foreign) == [True, True]
+    assert calls == [
+        (first, _CAPTURED),
+        (foreign, {"User-Agent": "browser"}),
+        (back, {
+            "User-Agent": "browser",
+            "Referer": _PAGE,
+            "Origin": "https://source.example",
+        }),
+    ]
+
+
+@pytest.mark.parametrize("captured", [
+    {"referer": _PAGE, "origin": "https://source.example"},
+    {"REFERER": _PAGE, "User-Agent": "browser"},
+    {"ORIGIN": "https://source.example", "User-Agent": "browser"},
+])
+@pytest.mark.parametrize("redirected", [True, False])
+def test_cdn_gets_generated_value_only_for_the_fields_that_were_captured(
+    monkeypatch, tmp_path, captured, redirected,
+):
+    """Same fields on the wire as before, any casing, different values."""
+    manifest_url = _MANIFESTS["hls"][0]
+    urls = ["https://source.example/0.ts"]
+    target = f"{_CDN_ORIGIN}/v/0.ts"
+    if not redirected:
+        urls.append(target)
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, captured=captured,
+        redirects={urls[0]: target} if redirected else None,
+    )
+
+    assert all(_download(downloader, *urls))
+    names = {name.lower() for name in captured}
+    expected = {}
+    if "referer" in names:
+        expected["Referer"] = manifest_url
+    if "origin" in names:
+        expected["Origin"] = _CDN_ORIGIN
+    assert calls[-1][0] == target
+    assert _without_user_agent(calls[-1][1]) == expected
+
+
+@pytest.mark.parametrize("strategy", ["segment_domain", "mobile_ua"])
+@pytest.mark.parametrize("redirected", [True, False])
+def test_every_strategy_found_on_the_trusted_host_stays_there(
+    monkeypatch, tmp_path, strategy, redirected,
+):
+    """segment_domain carries the source origin and mobile_ua the page URL."""
+    urls = ["https://source.example/0.ts", "https://source.example/1.ts"]
+    target = f"{_CDN_ORIGIN}/v/1.ts"
+    redirects = {urls[1]: target} if redirected else None
+    if not redirected:
+        urls[1] = target
+
+    def refuse(url, headers):
+        if url != urls[0]:
+            return False
+        if strategy == "segment_domain":
+            return headers.get("Referer") != "https://source.example/"
+        return "iPhone" not in headers["User-Agent"]
+
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects=redirects, refuse=refuse,
+    )
+
+    assert _download(downloader, *urls) == [True, True]
+    assert downloader.working_referer_strategy["name"] == strategy
+    assert calls[-1][0] == target
+    assert _without_user_agent(calls[-1][1]) == {
+        "Referer": _MANIFESTS["hls"][0], "Origin": _CDN_ORIGIN,
+    }
+    # Re-scoping the cached pair must not lose the strategy's own UA.
+    assert ("iPhone" in calls[-1][1]["User-Agent"]) == (strategy == "mobile_ua")
+
+
+@pytest.mark.parametrize("redirected", [True, False])
+def test_page_hosted_on_the_cdn_is_still_a_captured_value(
+    monkeypatch, tmp_path, redirected,
+):
+    """Only the bare own origin passes through; a page URL that merely starts
+    with the CDN's origin still carries the captured path and query."""
+    first = "https://source.example/0.ts"
+    target = f"{_CDN_ORIGIN}/v/0.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path,
+        captured={"Referer": f"{_CDN_ORIGIN}/watch?token=secret"},
+        redirects={first: target} if redirected else None,
+    )
+
+    assert all(_download(downloader, *([first] if redirected else [first, target])))
+    assert calls[-1] == (target, {"Referer": _MANIFESTS["hls"][0]})
+
+
+def test_cached_strategy_is_unchanged_when_no_trust_boundary_is_configured(
+    tmp_path,
+):
+    session = _CapturingSession(_FakeResponse(
+        status_code=200, content=_make_valid_ts_sample(),
+    ))
+    downloader = SegmentDownloader(
+        segments=[], output_dir=str(tmp_path), headers=dict(_CAPTURED),
+        session=session, max_retries=0,
+    )
+
+    assert all(_download(
+        downloader, "https://a.example/0.ts", "https://b.example/1.ts",
+    ))
+    assert [call["headers"] for call in session.calls] == [_CAPTURED] * 2
+
+
+@pytest.mark.parametrize("target", [
+    "https://foreign.example/0.ts",
+    "https://cdn.example/0.ts",                        # parent of the CDN
+    "https://media.cdn.example.attacker.example/0.ts",  # suffix lookalike
+    "http://media.cdn.example/0.ts",                   # scheme downgrade
+    "http://source.example/0.ts",
+])
+@pytest.mark.parametrize("redirected", [True, False])
+def test_host_outside_both_boundaries_gets_no_referer_at_all(
+    monkeypatch, tmp_path, target, redirected,
+):
+    first = "https://source.example/first.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects={first: target} if redirected else None,
+    )
+
+    assert all(_download(downloader, *([first] if redirected else [first, target])))
+    assert calls[-1] == (target, {"User-Agent": "browser"})
+
+
+def test_multi_hop_segment_redirect_rescopes_every_hop(monkeypatch, tmp_path):
+    hops = [
+        "https://source.example/0.ts",
+        f"{_CDN_ORIGIN}/a.ts",
+        "https://foreign.example/b.ts",
+        "https://edge.media.cdn.example/c.ts",
+        "https://source.example/d.ts",
+        f"{_CDN_ORIGIN}/e.ts",
+    ]
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects=dict(zip(hops, hops[1:])),
+    )
+
+    assert _download(downloader, hops[0]) == [True]
+    generated = {
+        "User-Agent": "browser",
+        "Referer": _MANIFESTS["hls"][0],
+        "Origin": _CDN_ORIGIN,
+    }
+    assert calls == list(zip(hops, [
+        _CAPTURED, generated, {"User-Agent": "browser"}, generated,
+        _CAPTURED, generated,
+    ]))
+
+
+def test_redirect_to_cdn_invents_no_referer_for_no_referer_strategy(
+    monkeypatch, tmp_path,
+):
+    first = "https://source.example/0.ts"
+    final = f"{_CDN_ORIGIN}/v/0.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects={first: final},
+        refuse=lambda _url, headers: "Referer" in headers,
+    )
+
+    assert _download(downloader, first) == [True]
+    assert downloader.working_referer_strategy["name"] == "no_referer"
+    assert calls[-1] == (final, {"User-Agent": "browser"})
+
+
+@pytest.mark.parametrize("host", [
+    "media.cdn.example", "edge.media.cdn.example",
+])
+def test_segments_that_start_on_the_cdn_keep_their_strategy_values(
+    monkeypatch, tmp_path, host,
+):
+    """The probe order and values on the CDN itself are unchanged: nothing,
+    the CDN's own origin, then the manifest URL."""
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, refuse=lambda _url, _headers: True,
+    )
+
+    assert _download(downloader, f"https://{host}/v/0.ts") == [False]
+    assert [
+        (headers.get("Referer"), headers.get("Origin"))
+        for _url, headers in calls
+    ] == [
+        (None, None),
+        (f"https://{host}/", f"https://{host}"),
+        (_MANIFESTS["hls"][0], _CDN_ORIGIN),
+        (None, None),
+        (None, None),
+    ]
+
+
+def test_strategy_cached_on_the_cdn_is_reused_unchanged_on_the_trusted_host(
+    monkeypatch, tmp_path,
+):
+    """Nothing captured is involved, so reuse must not cost a new probe."""
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path,
+        refuse=lambda _url, headers: headers.get("Referer") != f"{_CDN_ORIGIN}/",
+    )
+
+    assert _download(
+        downloader, f"{_CDN_ORIGIN}/v/0.ts", "https://source.example/1.ts",
+    ) == [True, True]
+    assert [url for url, _headers in calls] == [
+        f"{_CDN_ORIGIN}/v/0.ts", f"{_CDN_ORIGIN}/v/0.ts",
+        "https://source.example/1.ts",
+    ]
+    assert calls[-1][1]["Referer"] == f"{_CDN_ORIGIN}/"
+
+
+def test_cached_strategy_survives_a_segment_that_starts_on_a_foreign_host(
+    monkeypatch, tmp_path,
+):
+    """The foreign host sees no Referer, but the CDN it redirects to still
+    gets the generated one. Dropping it at the first hop would fail the cached
+    attempt and cost a full probe for every such segment."""
+    first = "https://source.example/0.ts"
+    foreign = "https://foreign.example/1.ts"
+    final = f"{_CDN_ORIGIN}/v/1.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects={foreign: final},
+        refuse=lambda url, headers: (
+            url == final and headers.get("Referer") != _MANIFESTS["hls"][0]
+        ),
+    )
+
+    assert _download(downloader, first, foreign) == [True, True]
+    assert calls == [
+        (first, _CAPTURED),
+        (foreign, {"User-Agent": "browser"}),
+        (final, {
+            "User-Agent": "browser",
+            "Referer": _MANIFESTS["hls"][0],
+            "Origin": _CDN_ORIGIN,
+        }),
+    ]
+
+
+def test_rejected_replacement_costs_the_same_probe_as_a_rejected_page_referer(
+    monkeypatch, tmp_path,
+):
+    """A CDN that refuses both the page URL and the manifest URL saw one
+    cached attempt plus the probe before; it must not see more now."""
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path,
+        refuse=lambda url, headers: (
+            url.startswith(_CDN_ORIGIN) and "Referer" in headers
+        ),
+    )
+
+    assert _download(
+        downloader, "https://source.example/0.ts",
+        f"{_CDN_ORIGIN}/v/1.ts", f"{_CDN_ORIGIN}/v/2.ts",
+    ) == [True, True, True]
+    assert [headers.get("Referer") for _url, headers in calls] == [
+        _PAGE, _MANIFESTS["hls"][0], None, None,
+    ]
+
+
+def test_operator_referer_override_still_wins_on_the_redirected_cdn_hop(
+    monkeypatch, tmp_path,
+):
+    import downloader as downloader_mod
+
+    first = "https://source.example/0.ts"
+    final = f"{_CDN_ORIGIN}/v/0.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path, redirects={first: final},
+    )
+    monkeypatch.setattr(
+        downloader_mod, "_HOST_HEADERS_BY_HOST",
+        {"media.cdn.example": {"referer": "https://operator.example/ref"}},
+    )
+
+    assert _download(downloader, first) == [True]
+    assert calls[-1] == (final, {
+        "User-Agent": "browser",
+        "referer": "https://operator.example/ref",
+        "Origin": _CDN_ORIGIN,
+    })
+
+
+_OPERATOR_HEADERS = {"media.cdn.example": {"X-Cdn-Token": "operator-token"}}
+
+
+@pytest.mark.parametrize("redirected", [True, False])
+@pytest.mark.parametrize("target, gets_override", [
+    (f"{_CDN_ORIGIN}/v/1.ts", True),
+    (f"{_CDN_ORIGIN}/v/a\\b.ts?u=x\\@y", True),
+    (f"{_CDN_ORIGIN}/v/a%5Cb.ts", True),
+    ("https://MEDIA.cdn.example:8443/v/1.ts", True),
+    ("https://a.b.media.cdn.example/v/1.ts", True),
+    ("https://user:pw@media.cdn.example/v/1.ts", True),
+    ("https://other.example\\@media.cdn.example/v/1.ts", False),
+    ("https://other.example\\.media.cdn.example/v/1.ts", False),
+    ("https://other.example:443\\@media.cdn.example/v/1.ts", False),
+])
+def test_operator_override_follows_the_host_field_as_clients_read_it(
+    monkeypatch, tmp_path, redirected, target, gets_override,
+):
+    """HOST_HEADERS_FILE values belong to the host the client connects to.
+    With a backslash in the host field urlparse and requests read different
+    hosts, so no override is sent there; any other spelling of the
+    configured host keeps it."""
+    import downloader as downloader_mod
+
+    first = "https://source.example/0.ts"
+    downloader, calls = _split_boundary_downloader(
+        monkeypatch, tmp_path,
+        redirects={first: target} if redirected else None,
+    )
+    monkeypatch.setattr(
+        downloader_mod, "_HOST_HEADERS_BY_HOST", dict(_OPERATOR_HEADERS),
+    )
+
+    _download(downloader, first if redirected else target)
+    sent = [headers for url, headers in calls if url == target]
+    assert sent
+    for headers in sent:
+        assert ("X-Cdn-Token" in headers) is gets_override
+
+
+def test_key_request_sends_no_operator_override_to_a_backslash_host_field(
+    monkeypatch, tmp_path,
+):
+    import downloader as downloader_mod
+
+    downloader, calls = _split_boundary_downloader(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        downloader_mod, "_HOST_HEADERS_BY_HOST", dict(_OPERATOR_HEADERS),
+    )
+    key_url = "https://other.example\\@media.cdn.example/v/0.key"
+
+    assert downloader._get_key_bytes(key_url) == b"\x22" * 16
+    assert calls
+    assert all("X-Cdn-Token" not in headers for _url, headers in calls)
+
+
+def test_requests_session_sends_no_operator_override_to_a_backslash_host(
+    monkeypatch, tmp_path,
+):
+    """Without curl_cffi the worker falls back to requests, which connects to
+    the host before the backslash."""
+    import io
+
+    import requests
+    import urllib3
+    from requests.adapters import HTTPAdapter
+
+    import downloader as downloader_mod
+
+    monkeypatch.delenv("SSRF_GUARD", raising=False)
+    monkeypatch.setattr(
+        downloader_mod, "_HOST_HEADERS_BY_HOST", dict(_OPERATOR_HEADERS),
+    )
+    first = "https://source.example/0.ts"
+    location = "https://other.example\\@media.cdn.example/v/0.ts"
+    body = _make_valid_ts_sample()
+    sent = []
+
+    class Adapter(HTTPAdapter):
+        def send(self, request, **_kwargs):
+            host = urllib3.util.parse_url(request.url).host
+            sent.append((host, {name.lower() for name in request.headers}))
+            if host == "source.example":
+                status, headers, payload = 302, {"Location": location}, b""
+            else:
+                status, headers, payload = 200, {}, body
+            return self.build_response(request, urllib3.HTTPResponse(
+                body=io.BytesIO(payload), status=status, headers=headers,
+                preload_content=False,
+            ))
+
+    session = requests.Session()
+    session.mount("https://", Adapter())
+    manifest_url = _MANIFESTS["hls"][0]
+    downloader = SegmentDownloader(
+        segments=[],
+        output_dir=str(tmp_path),
+        headers=dict(_CAPTURED),
+        m3u8_url=manifest_url,
+        header_trust_base="https://source.example/start",
+        referer_trust_base=manifest_url,
+        session=session,
+        max_retries=0,
+    )
+
+    assert downloader.download_segment({"url": first, "index": 0}) is not None
+    assert [host for host, _names in sent] == ["source.example", "other.example"]
+    assert "x-cdn-token" not in sent[1][1]
+    assert "cookie" not in sent[1][1]
+
+
 # --- v2.3.16: mobile_ua fallback strategy -----------
 
 

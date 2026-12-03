@@ -2577,6 +2577,104 @@ def test_worker_mpd_uses_require_all_and_classifies_segment_cap_nonretryable(
     assert "response body exceeded limit" in str(error)
 
 
+def test_worker_mpd_segments_never_send_captured_referer_to_the_cdn(
+    monkeypatch, tmp_path,
+):
+    """Both DASH SegmentDownloaders (video, then audio), wired by the real
+    worker: the manifest moved to a CDN, and each track has one segment that
+    redirects there and one that starts there."""
+    import tempfile
+
+    worker = _make_mpd_worker_with_stubs(monkeypatch, ssrf_guard_enabled=False)
+    import mpd_parser as mpd_mod
+    import ssl_adapter as ssl_mod
+    import worker as worker_mod
+
+    monkeypatch.setenv("MAX_DOWNLOAD_WORKERS", "1")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    page = "https://source.example/watch?token=secret"
+    job_url = "https://source.example/start.mpd"
+    cdn = "https://media.cdn.example"
+    manifest_url = f"{cdn}/v/stream.mpd"
+    body = (264).to_bytes(4, "big") + b"moof" + b"\x00" * 256
+
+    def track(name):
+        return {
+            "segments": [
+                {"url": f"https://source.example/{name}0.m4s", "index": 0},
+                {"url": f"{cdn}/v/{name}1.m4s", "index": 1},
+            ],
+            "segment_count": 2,
+            "init_segment_url": None,
+            "bandwidth": 1,
+            "resolution": "1x1",
+        }
+
+    monkeypatch.setattr(
+        mpd_mod, "parse_mpd",
+        lambda *_args, **_kwargs: {
+            "duration": 1.0, "video": track("v"), "audio": track("a"),
+        },
+    )
+    calls = []
+
+    class _Response:
+        cookies = {}
+
+        def __init__(self, url, status_code, content=b"", headers=None):
+            self.url, self.status_code = url, status_code
+            self.content, self.headers = content, headers or {}
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size=None):
+            yield self.content
+
+        def close(self):
+            pass
+
+    def get(url, headers=None, **_kwargs):
+        calls.append((url, dict(headers or {})))
+        if url == job_url:
+            return _Response(url, 302, headers={"location": manifest_url})
+        if url.startswith("https://source.example/"):
+            name = url.rsplit("/", 1)[1]
+            return _Response(url, 302, headers={"location": f"{cdn}/v/{name}"})
+        return _Response(url, 200, b"<MPD/>" if url == manifest_url else body)
+
+    def stop_before_output(_subdir):
+        raise RuntimeError("both tracks downloaded")
+
+    # Nothing after the downloads matters here; never touch /downloads.
+    monkeypatch.setattr(worker_mod, "resolve_output_dir", stop_before_output)
+    worker.is_job_cancelled = lambda _job_id: False
+    ssl_mod.create_impersonated_session().get.side_effect = get
+    worker._process_mpd_download("job-dash-boundary", {
+        "url": job_url,
+        "headers": {
+            "Cookie": "sid=secret", "Referer": page,
+            "Origin": "https://source.example",
+        },
+    })
+
+    error = worker._handle_job_failure.call_args[0][2]
+    assert "both tracks downloaded" in str(error)
+    assert [url for url, _headers in calls] == [
+        job_url, manifest_url,
+        "https://source.example/v0.m4s", f"{cdn}/v/v0.m4s", f"{cdn}/v/v1.m4s",
+        "https://source.example/a0.m4s", f"{cdn}/v/a0.m4s", f"{cdn}/v/a1.m4s",
+    ]
+    for url, headers in calls:
+        if url.startswith("https://source.example/"):
+            assert headers["Referer"] == page
+            continue
+        assert "source.example" not in repr(headers), url
+        assert "secret" not in repr(headers), url
+    for _url, headers in calls[3:5] + calls[6:8]:
+        assert (headers["Referer"], headers["Origin"]) == (manifest_url, cdn)
+
+
 def test_worker_mpd_fetch_blocks_private_intermediate_redirect(monkeypatch):
     worker = _make_mpd_worker_with_stubs(monkeypatch, ssrf_guard_enabled=True)
     import ipaddress

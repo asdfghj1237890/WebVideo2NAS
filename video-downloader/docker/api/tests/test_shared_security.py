@@ -276,6 +276,86 @@ def test_guarded_get_rescopes_headers_on_cross_origin_redirect(monkeypatch):
     assert session.calls[1][1]["headers"] == {"User-Agent": "browser"}
 
 
+_TRUSTED_BASE = "https://trusted.example/manifest.m3u8"
+_CAPTURED = {
+    "Cookie": "sid=secret",
+    "Authorization": "Bearer secret",
+    "X-Playback-Token": "secret",
+    "Referer": "https://trusted.example/watch?token=secret",
+    "Origin": "https://trusted.example",
+    "User-Agent": "browser",
+}
+
+
+@pytest.mark.parametrize("target, base", [
+    ("https://10.0.0.5/v/0.ts", "https://10.0.0.5/v/master.m3u8"),
+    ("https://[::1]:8443/v/0.ts", "https://[::1]:8443/v/master.m3u8"),
+    (
+        "http://[fe80::1%25eth0]:8096/v/0.ts",
+        "http://[fe80::1%25eth0]:8096/v/master.m3u8",
+    ),
+    ("https://node7.cluster.42/v/0.ts", "https://node7.cluster.42/v/m.m3u8"),
+])
+def test_job_on_an_address_keeps_its_own_captured_headers(target, base):
+    import shared.security as sec
+
+    assert sec.is_trusted_for_captured_headers(target, base) is True
+    assert sec.scoped_captured_headers(_CAPTURED, target, base) == _CAPTURED
+
+
+@pytest.mark.parametrize("location", [
+    "https://other.example\\@www.trusted.example/x",
+    "https://other.example\\.trusted.example/x",
+    "//other.example\\@www.trusted.example/x",
+])
+def test_requests_redirect_to_backslash_host_gets_no_captured_headers(
+    monkeypatch, location,
+):
+    """With the guard off, guarded_get still scopes every hop. requests reads
+    the host up to the backslash; it must not receive the captured headers."""
+    monkeypatch.delenv("SSRF_GUARD", raising=False)
+    import io
+
+    import requests
+    import urllib3
+    from requests.adapters import HTTPAdapter
+
+    import shared.security as sec
+
+    sent = []
+
+    class Adapter(HTTPAdapter):
+        def send(self, request, **_kwargs):
+            host = urllib3.util.parse_url(request.url).host
+            sent.append((host, {k.lower() for k in request.headers}))
+            status, headers = (
+                (302, {"Location": location}) if len(sent) == 1 else (200, {})
+            )
+            return self.build_response(request, urllib3.HTTPResponse(
+                body=io.BytesIO(b""), status=status, headers=headers,
+                preload_content=False,
+            ))
+
+    session = requests.Session()
+    session.mount("https://", Adapter())
+    session.mount("http://", Adapter())
+    sec.guarded_get(
+        session,
+        _TRUSTED_BASE,
+        headers=dict(_CAPTURED),
+        headers_for_url=lambda target, headers: sec.scoped_captured_headers(
+            headers, target, _TRUSTED_BASE,
+        ),
+    )
+
+    assert [host for host, _names in sent] == [
+        "trusted.example", "other.example",
+    ]
+    assert "cookie" in sent[0][1]
+    captured = {"cookie", "authorization", "x-playback-token", "referer", "origin"}
+    assert sent[1][1] & captured == set()
+
+
 def test_shared_security_public_ip_policy_matches_api_and_worker_ssrf_guard():
     from shared.security import is_ip_public
 
