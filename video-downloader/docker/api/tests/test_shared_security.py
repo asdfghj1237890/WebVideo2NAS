@@ -74,6 +74,65 @@ def test_guarded_get_blocks_redirect_to_internal(monkeypatch):
     assert redirect.closed is True
 
 
+@pytest.mark.parametrize("location", [
+    "http://169.254.169.254\\@public.example/../../latest/meta-data/",
+    "//127.0.0.1\\@public.example/secret",
+    "http://public.example\\@127.0.0.1/",
+    "http://ß.public.example/",  # looked up as ss., connected to as xn--zca.
+    "http://ς.public.example/",
+    "http://ß.public.example/".encode("utf-8").decode("latin-1"),
+    "http://internal%2epublic.example/",
+    "http://127%2e0%2e0%2e1/",
+])
+def test_guarded_get_blocks_ambiguous_hosts(monkeypatch, location):
+    """The guard and the transports disagree on the host of these URLs, so the
+    host that was validated is not the host that would be connected to."""
+    monkeypatch.setenv("SSRF_GUARD", "true")
+    import shared.security as sec
+
+    monkeypatch.setattr(sec, "resolve_host_ips", lambda h: [_ip("8.8.8.8")])
+    sess = _StubSession({"https://public.example/a": _StubResponse(302, location=location)})
+
+    with pytest.raises(sec.SsrfBlocked):
+        sec.guarded_get(sess, "https://public.example/a")
+    assert [c[0] for c in sess.calls] == ["https://public.example/a"]
+
+
+@pytest.mark.parametrize("url", [
+    "https://public.example/a\\b.mp4?name=c\\d",
+    "https://public.example/影片%2e.mp4?q=ß",
+    "https://xn--fiq228c.example/a.mp4",
+    "https://My_Host-1.public.example.:8443/a.mp4",
+    "https://user:pa%40ss@public.example/a.mp4",
+    "https://8.8.8.8/a.mp4",
+    "https://[2001:4860:4860::8888]:8443/a.mp4",
+])
+def test_ordinary_hosts_stay_allowed(monkeypatch, url):
+    monkeypatch.setenv("SSRF_GUARD", "true")
+    import shared.security as sec
+
+    monkeypatch.setattr(sec, "resolve_host_ips", lambda h: [_ip("8.8.8.8")])
+    sec.assert_host_allowed(url)
+
+
+@pytest.mark.parametrize("location", [
+    "/影片.mp4".encode("utf-8").decode("latin-1"),  # as requests exposes raw UTF-8
+    "/影片.mp4",
+])
+def test_guarded_get_decodes_raw_utf8_location(monkeypatch, location):
+    monkeypatch.setenv("SSRF_GUARD", "true")
+    import shared.security as sec
+
+    monkeypatch.setattr(sec, "resolve_host_ips", lambda h: [_ip("8.8.8.8")])
+    final = _StubResponse(200)
+    sess = _StubSession({
+        "https://public.example/a": _StubResponse(302, location=location),
+        "https://public.example/影片.mp4": final,
+    })
+
+    assert sec.guarded_get(sess, "https://public.example/a") is final
+
+
 def test_guarded_get_follows_public_redirect(monkeypatch):
     monkeypatch.setenv("SSRF_GUARD", "true")
     import shared.security as sec

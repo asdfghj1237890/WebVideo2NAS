@@ -32,6 +32,7 @@ from shared.security import redacted_headers_for_log as _shared_redacted_headers
 from shared.security import resolve_host_ips as _shared_resolve_host_ips
 from shared.security import SsrfBlocked
 from shared.security import scoped_captured_headers
+from shared.security import ssrf_guard_enabled
 
 # Configuration
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/m3u8_db")
@@ -1700,12 +1701,28 @@ class DownloadWorker:
 
             # Stream download with progress (using legacy SSL for compatibility)
             session = create_legacy_session()
-            response = session.get(
-                job['url'],
-                headers=headers,
-                stream=True,
-                timeout=30
-            )
+
+            def _direct_get(request_headers):
+                # With the guard on, guarded_get follows redirects itself and
+                # so loses the Cookie/Authorization stripping requests does on
+                # redirect; scope headers to the job URL instead. With it off,
+                # leave headers_for_url unset to keep the plain session.get.
+                scope_headers = None
+                if ssrf_guard_enabled():
+                    def scope_headers(target, captured):
+                        return _scoped_worker_media_headers(
+                            captured, target, job["url"],
+                        )
+                return guarded_get(
+                    session,
+                    job["url"],
+                    headers=request_headers,
+                    stream=True,
+                    timeout=30,
+                    headers_for_url=scope_headers,
+                )
+
+            response = _direct_get(headers)
             response.raise_for_status()
             
             # If the origin throttles single-connection throughput, try multi-connection
@@ -1740,12 +1757,7 @@ class DownloadWorker:
                 next_check_bytes = check_bytes_step
                 last_reported_progress = -1
 
-                resp = session.get(
-                    job["url"],
-                    headers=headers,
-                    stream=True,
-                    timeout=30,
-                )
+                resp = _direct_get(headers)
                 resp.raise_for_status()
                 try:
                     with open(output_file, "wb") as f:
@@ -1785,12 +1797,7 @@ class DownloadWorker:
                 probe_headers = headers.copy()
                 probe_headers["Range"] = "bytes=0-0"
                 probe_headers["Accept-Encoding"] = "identity"
-                resp = session.get(
-                    job["url"],
-                    headers=probe_headers,
-                    stream=True,
-                    timeout=30,
-                )
+                resp = _direct_get(probe_headers)
                 try:
                     if resp.status_code != 206:
                         return False, 0
@@ -1850,12 +1857,7 @@ class DownloadWorker:
                         part_headers["Range"] = f"bytes={start}-{end}"
                         part_headers["Accept-Encoding"] = "identity"
 
-                        resp = session.get(
-                            job["url"],
-                            headers=part_headers,
-                            stream=True,
-                            timeout=30,
-                        )
+                        resp = _direct_get(part_headers)
                         try:
                             # If server ignores Range, it will often return 200.
                             if resp.status_code != 206:
