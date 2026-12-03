@@ -1741,11 +1741,22 @@ def test_cross_origin_hls_key_uses_final_playlist_referer_without_secrets(
 def test_hls_key_generated_headers_replace_lowercase_captured_casing(
     monkeypatch, tmp_path,
 ):
+    """The captured pair goes first. The generated fallback must replace every
+    captured casing rather than sit next to a stale lowercase duplicate."""
     import downloader as downloader_mod
 
     monkeypatch.setattr(downloader_mod, "_HOST_HEADERS_BY_HOST", {})
-    response = _FakeResponse(status_code=200, content=b"\x24" * 16)
-    session = _CapturingSession(response)
+    responses = [
+        _FakeResponse(status_code=403),
+        _FakeResponse(status_code=200, content=b"\x24" * 16),
+    ]
+    session = _CapturingSession(None)
+
+    def get(url, headers=None, **_kwargs):
+        session.calls.append({"url": url, "headers": dict(headers or {})})
+        return responses[len(session.calls) - 1]
+
+    session.get = get
     playlist_url = "https://media.cdn.example/final/index.m3u8"
     downloader = SegmentDownloader(
         segments=[],
@@ -1763,11 +1774,18 @@ def test_hls_key_generated_headers_replace_lowercase_captured_casing(
 
     downloader._get_key_bytes("https://media.cdn.example/final/key.bin")
 
-    assert session.calls[0]["headers"] == {
-        "User-Agent": "browser",
-        "Referer": playlist_url,
-        "Origin": "https://media.cdn.example",
-    }
+    assert [call["headers"] for call in session.calls] == [
+        {
+            "User-Agent": "browser",
+            "referer": "https://captured.example/stale-ref",
+            "origin": "https://captured.example",
+        },
+        {
+            "User-Agent": "browser",
+            "Referer": playlist_url,
+            "Origin": "https://media.cdn.example",
+        },
+    ]
 
 
 def test_hls_key_preserves_case_insensitive_host_referer_override(
@@ -2996,3 +3014,384 @@ def test_single_mode_flag_bypasses_report_failure(monkeypatch, tmp_path):
 
     # report_failure must NOT have been called in single mode.
     assert bumps == []
+
+
+# ---------------------------------------------------------------------------
+# AES key Referer strategies: captured page first, playlist URL as fallback.
+# ---------------------------------------------------------------------------
+
+
+_KEY_PLAYLIST = "https://media.cdn.example/hls/index.m3u8"
+_KEY_PAGE = "https://media.cdn.example/watch/1"
+
+
+class _KeyEndpoint:
+    """Session answering key GETs from ``policy(url, headers)``.
+
+    The policy returns a status code, a ``_FakeResponse``, or an exception to
+    raise. 200 serves a valid 16-byte key.
+    """
+
+    def __init__(self, policy):
+        self._policy = policy
+        self._lock = threading.Lock()
+        self.calls = []
+
+    def get(self, url, headers=None, **_kwargs):
+        headers = dict(headers or {})
+        with self._lock:
+            self.calls.append((url, headers))
+        answer = self._policy(url, headers)
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, int):
+            return _FakeResponse(
+                status_code=answer,
+                content=b"\x22" * 16 if answer == 200 else b"<html></html>",
+            )
+        return answer
+
+    def referers(self):
+        return [headers.get("Referer") for _url, headers in self.calls]
+
+
+def _key_downloader(monkeypatch, tmp_path, policy, *, host_headers=None, **kwargs):
+    import downloader as downloader_mod
+
+    monkeypatch.setattr(
+        downloader_mod, "_HOST_HEADERS_BY_HOST", host_headers or {},
+    )
+    endpoint = _KeyEndpoint(policy)
+    options = {
+        "headers": {
+            "Cookie": "sid=secret",
+            "Authorization": "Bearer captured",
+            "Referer": _KEY_PAGE,
+            "Origin": "https://media.cdn.example",
+            "User-Agent": "browser",
+        },
+        "m3u8_url": _KEY_PLAYLIST,
+        "header_trust_base": _KEY_PLAYLIST,
+        "referer_trust_base": _KEY_PLAYLIST,
+        "max_retries": 0,
+    }
+    options.update(kwargs)
+    return (
+        SegmentDownloader(
+            segments=[], output_dir=str(tmp_path), session=endpoint, **options,
+        ),
+        endpoint,
+    )
+
+
+def _key_url(index=0, host="media.cdn.example"):
+    return f"https://{host}/hls/key{index}.bin"
+
+
+def test_key_uses_captured_page_referer_first(monkeypatch, tmp_path):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path,
+        lambda _url, headers: 200 if headers.get("Referer") == _KEY_PAGE else 403,
+    )
+
+    assert downloader._get_key_bytes(_key_url()) == b"\x22" * 16
+    assert endpoint.referers() == [_KEY_PAGE]
+    assert endpoint.calls[0][1]["Cookie"] == "sid=secret"
+
+
+@pytest.mark.parametrize("status", [401, 403, 474])
+def test_key_falls_back_to_playlist_referer_once_per_host(
+    monkeypatch, tmp_path, status,
+):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path,
+        lambda _url, headers: (
+            200 if headers.get("Referer") == _KEY_PLAYLIST else status
+        ),
+    )
+
+    for index in range(5):
+        downloader._get_key_bytes(_key_url(index))
+
+    assert endpoint.referers() == [_KEY_PAGE] + [_KEY_PLAYLIST] * 5
+
+
+@pytest.mark.parametrize("status", [404, 410, 429, 500, 503])
+def test_key_status_unrelated_to_headers_never_tries_second_referer(
+    monkeypatch, tmp_path, status,
+):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: status,
+    )
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        downloader._get_key_bytes(_key_url())
+
+    assert endpoint.referers() == [_KEY_PAGE]
+    assert downloader._key_strategy_by_host == {}
+
+
+def test_key_transport_error_never_tries_second_referer(monkeypatch, tmp_path):
+    import requests
+
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path,
+        lambda _url, _headers: requests.exceptions.ConnectionError("reset"),
+    )
+
+    with pytest.raises(requests.exceptions.ConnectionError):
+        downloader._get_key_bytes(_key_url())
+
+    assert endpoint.referers() == [_KEY_PAGE]
+    assert downloader._key_strategy_by_host == {}
+
+
+def test_key_size_violation_never_tries_second_referer(monkeypatch, tmp_path):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path,
+        lambda _url, _headers: _FakeResponse(
+            status_code=200, content=b"<html>blocked</html>",
+        ),
+    )
+
+    with pytest.raises(NonRetryableKeyResourceError):
+        downloader._get_key_bytes(_key_url())
+
+    assert endpoint.referers() == [_KEY_PAGE]
+
+
+def test_key_refused_both_ways_costs_one_extra_request_in_total(
+    monkeypatch, tmp_path,
+):
+    from downloader import _classify_failure
+
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: 403,
+    )
+
+    for index in range(20):
+        with pytest.raises(RuntimeError, match="HTTP 403") as caught:
+            downloader._get_key_bytes(_key_url(index))
+        # The worker's fail-fast guard depends on this bucket.
+        assert _classify_failure(str(caught.value)) == "http_auth"
+
+    # 20 keys: one probe (page + playlist), then one request per key.
+    assert endpoint.referers() == [_KEY_PAGE] + [_KEY_PLAYLIST] * 20
+
+
+@pytest.mark.parametrize("second", [429, 503, "transport"])
+def test_key_fallback_failing_otherwise_still_settles_the_host(
+    monkeypatch, tmp_path, second,
+):
+    """Page Referer refused, then the fallback hits a struggling host. The
+    refused page request must not be repeated on every later key fetch."""
+    import requests
+
+    def policy(_url, headers):
+        if headers.get("Referer") == _KEY_PAGE:
+            return 403
+        if second == "transport":
+            return requests.exceptions.ConnectionError("reset")
+        return second
+
+    downloader, endpoint = _key_downloader(monkeypatch, tmp_path, policy)
+
+    for index in range(5):
+        with pytest.raises((RuntimeError, requests.exceptions.ConnectionError)):
+            downloader._get_key_bytes(_key_url(index))
+
+    assert endpoint.referers() == [_KEY_PAGE] + [_KEY_PLAYLIST] * 5
+
+
+def test_key_probe_on_one_host_does_not_block_another(monkeypatch, tmp_path):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: 200,
+    )
+    busy = downloader._key_probe_lock_for("a.media.cdn.example")
+    busy.acquire()
+    try:
+        started = time.monotonic()
+        key = downloader._get_key_bytes(_key_url(host="b.media.cdn.example"))
+        elapsed = time.monotonic() - started
+    finally:
+        busy.release()
+
+    assert key == b"\x22" * 16
+    assert elapsed < 1.0
+    assert endpoint.referers() == [_KEY_PAGE]
+
+
+def test_key_probe_is_single_flight_across_distinct_key_urls(
+    monkeypatch, tmp_path,
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def slow_first(_url, headers):
+        time.sleep(0.02)
+        return 200 if headers.get("Referer") == _KEY_PLAYLIST else 403
+
+    downloader, endpoint = _key_downloader(monkeypatch, tmp_path, slow_first)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        keys = list(pool.map(
+            lambda i: downloader._get_key_bytes(_key_url(i)), range(8),
+        ))
+
+    assert keys == [b"\x22" * 16] * 8
+    assert endpoint.referers().count(_KEY_PAGE) == 1
+    assert endpoint.referers().count(_KEY_PLAYLIST) == 8
+
+
+def test_key_probe_waiter_stops_on_cancel(monkeypatch, tmp_path):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: 200,
+    )
+    busy = downloader._key_probe_lock_for("media.cdn.example")
+    busy.acquire()
+    try:
+        downloader.request_stop()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            downloader._get_key_bytes(_key_url())
+    finally:
+        busy.release()
+    assert endpoint.calls == []
+
+
+def test_key_probe_outcome_is_not_shared_between_hosts(monkeypatch, tmp_path):
+    def policy(url, headers):
+        wanted = _KEY_PAGE if "//a." in url else _KEY_PLAYLIST
+        return 200 if headers.get("Referer") == wanted else 403
+
+    downloader, endpoint = _key_downloader(monkeypatch, tmp_path, policy)
+
+    for host in ("a.media.cdn.example", "b.media.cdn.example"):
+        for index in range(2):
+            downloader._get_key_bytes(_key_url(index, host))
+
+    assert endpoint.referers() == [
+        _KEY_PAGE, _KEY_PAGE, _KEY_PAGE, _KEY_PLAYLIST, _KEY_PLAYLIST,
+    ]
+
+
+@pytest.mark.parametrize("key_host", [
+    "media.cdn.example.attacker.example",   # suffix lookalike
+    "cdn.example",                          # parent of the trusted host
+    "other.example",
+])
+def test_key_on_untrusted_host_never_gets_captured_headers(
+    monkeypatch, tmp_path, key_host,
+):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: 403,
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        downloader._get_key_bytes(_key_url(host=key_host))
+
+    assert [headers for _url, headers in endpoint.calls] == [
+        {"User-Agent": "browser"},
+    ]
+
+
+def test_key_scheme_downgrade_never_gets_captured_headers(monkeypatch, tmp_path):
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: 403,
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        downloader._get_key_bytes("http://media.cdn.example/hls/key0.bin")
+
+    assert [headers for _url, headers in endpoint.calls] == [
+        {"User-Agent": "browser"},
+    ]
+
+
+def test_key_redirect_off_the_trust_boundary_drops_the_page_referer(
+    monkeypatch, tmp_path,
+):
+    """source.example is trusted for captured headers; the final playlist's
+    CDN is trusted only for the generated Referer."""
+    page = "https://source.example/watch?token=secret"
+
+    def policy(url, _headers):
+        if "//source.example/" in url:
+            return _FakeResponse(
+                status_code=302,
+                headers={"location": "https://media.cdn.example/hls/key0.bin"},
+            )
+        return 200
+
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, policy,
+        headers={
+            "Cookie": "sid=secret",
+            "Authorization": "Bearer captured",
+            "Referer": page,
+            "Origin": "https://source.example",
+            "User-Agent": "browser",
+        },
+        header_trust_base="https://source.example/start.m3u8",
+    )
+
+    downloader._get_key_bytes("https://source.example/key0.bin")
+
+    (first_url, first), (second_url, second) = endpoint.calls
+    assert first_url == "https://source.example/key0.bin"
+    assert first["Referer"] == page
+    assert second_url == "https://media.cdn.example/hls/key0.bin"
+    assert second == {
+        "User-Agent": "browser",
+        "Referer": _KEY_PLAYLIST,
+        "Origin": "https://media.cdn.example",
+    }
+
+
+@pytest.mark.parametrize("target", [
+    "https://other.example/k",              # unrelated host
+    "http://media.cdn.example/hls/k",       # scheme downgrade
+    "https://media.cdn.example:8443/k",     # different port
+    "https://cdn.example/k",                # parent domain
+])
+def test_key_redirect_during_probe_sends_target_no_captured_headers(
+    monkeypatch, tmp_path, target,
+):
+    """Both candidates are tried and both are redirected off the trust
+    boundary. The target must see neither the captured headers nor a
+    generated Referer, on either attempt."""
+    def policy(url, _headers):
+        if url == _key_url():
+            return _FakeResponse(status_code=302, headers={"location": target})
+        return 403
+
+    downloader, endpoint = _key_downloader(monkeypatch, tmp_path, policy)
+
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        downloader._get_key_bytes(_key_url())
+
+    assert [url for url, _headers in endpoint.calls] == [
+        _key_url(), target, _key_url(), target,
+    ]
+    assert endpoint.referers()[0::2] == [_KEY_PAGE, _KEY_PLAYLIST]
+    for url, headers in endpoint.calls:
+        if url == target:
+            assert headers == {"User-Agent": "browser"}
+
+
+def test_key_host_referer_override_is_sent_once(monkeypatch, tmp_path):
+    """HOST_HEADERS_FILE makes both candidates identical on the wire, so a
+    rejection must not repeat the very same request."""
+    downloader, endpoint = _key_downloader(
+        monkeypatch, tmp_path, lambda _url, _headers: 403,
+        host_headers={
+            "media.cdn.example": {
+                "referer": "https://operator.example/",
+                "Origin": "https://operator.example",
+            },
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        downloader._get_key_bytes(_key_url())
+
+    assert len(endpoint.calls) == 1
+    assert endpoint.calls[0][1]["referer"] == "https://operator.example/"

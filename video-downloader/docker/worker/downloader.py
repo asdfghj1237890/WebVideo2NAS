@@ -198,6 +198,10 @@ class NonRetryableKeyResourceError(NonRetryableSegmentResourceError):
     """
 
 
+class _KeyHeadersRejected(RuntimeError):
+    """The key endpoint answered, but refused this Referer/Origin pair."""
+
+
 class RequiredSegmentFailed(RuntimeError):
     """A downloader configured for all-or-nothing output lost one segment."""
 
@@ -710,6 +714,12 @@ class SegmentDownloader:
         self._key_cache = {}
         self._key_failure_cache: Dict[str, str] = {}
         self._key_inflight: Dict[str, Future] = {}
+        # Which header set each key host accepted, plus one lock per host that
+        # lets only one thread find out. Rotating-key playlists would otherwise
+        # probe once per key URL instead of once per host.
+        self._key_strategy_by_host: Dict[str, str] = {}
+        self._key_probe_locks: Dict[str, threading.Lock] = {}
+        self._key_probe_locks_guard = threading.Lock()
         self._key_cache_lock = threading.Lock()
         
         self.downloaded_count = 0
@@ -953,8 +963,135 @@ class SegmentDownloader:
                 if self._key_inflight.get(key_url) is future:
                     self._key_inflight.pop(key_url, None)
 
+    # Statuses that mean "these headers were refused". 429/5xx and transport
+    # errors mean the host is struggling, so they never trigger a second try.
+    _KEY_HEADER_REJECTION_STATUSES = frozenset({401, 403, 474})
+
+    def _key_headers_for_hop(self, target_url: str, headers: Dict) -> Dict:
+        """Scope key headers for one hop, generating a Referer only if needed.
+
+        Captured headers are scoped to each hop's host. When the hop carries
+        no Referer, the generated value is the playlist URL.
+        """
+        scoped = self._headers_for_target(headers, target_url)
+        if (
+            self.m3u8_url
+            and self.referer_trust_base
+            and _get_header_ci(scoped, "Referer") is None
+            and is_trusted_for_captured_headers(
+                target_url,
+                self.referer_trust_base,
+            )
+        ):
+            scoped["Referer"] = self.m3u8_url
+            if _get_header_ci(scoped, "Origin") is None:
+                parts = urlparse(self.m3u8_url)
+                scoped["Origin"] = f"{parts.scheme}://{parts.netloc}"
+        return scoped
+
+    def _key_header_candidates(self, key_url: str) -> List[tuple]:
+        """Ordered (name, headers) sets worth trying for one key URL.
+
+        A captured page Referer comes first, as it does for segments and init.
+        It is present only when the key URL is inside the captured-header trust
+        boundary; otherwise scoping removes it and the playlist URL is the only
+        candidate.
+        """
+        captured = self._captured_headers_for_target(self.headers, key_url)
+        candidates = []
+        if _get_header_ci(captured, "Referer"):
+            candidates.append(("source_page", captured))
+        if (
+            self.m3u8_url
+            and self.referer_trust_base
+            and is_trusted_for_captured_headers(
+                key_url,
+                self.referer_trust_base,
+            )
+        ):
+            generated = dict(captured)
+            parts = urlparse(self.m3u8_url)
+            _replace_header_ci(generated, "Referer", self.m3u8_url)
+            _replace_header_ci(
+                generated, "Origin", f"{parts.scheme}://{parts.netloc}",
+            )
+            candidates.append(("m3u8_url", generated))
+        if not candidates:
+            return [("captured", captured)]
+        # A HOST_HEADERS_FILE override can make both sets identical on the
+        # wire. Sending the same request twice would only add load.
+        on_wire = [
+            {
+                str(name).strip().lower(): value
+                for name, value in
+                self._key_headers_for_hop(key_url, headers).items()
+            }
+            for _name, headers in candidates
+        ]
+        if len(candidates) == 2 and on_wire[0] == on_wire[1]:
+            candidates.pop()
+        return candidates
+
     def _fetch_key_bytes_uncached(self, key_url: str) -> bytes:
-        """Perform one bounded network fetch for an uncached AES key."""
+        """Fetch one uncached AES key, probing Referer sets once per host."""
+        key_host = urlparse(key_url).hostname or ""
+        candidates = self._key_header_candidates(key_url)
+        if len(candidates) == 1:
+            return self._fetch_key_once(key_url, candidates[0][1])
+
+        chosen = self._key_strategy_by_host.get(key_host)
+        if chosen is None:
+            probe_lock = self._key_probe_lock_for(key_host)
+            while not probe_lock.acquire(timeout=0.1):
+                if self._stop_event.is_set():
+                    raise RuntimeError("AES-128 key probe wait cancelled")
+            try:
+                chosen = self._key_strategy_by_host.get(key_host)
+                if chosen is None:
+                    return self._probe_key_headers(
+                        key_url, key_host, candidates,
+                    )
+            finally:
+                probe_lock.release()
+        return self._fetch_key_once(key_url, dict(candidates)[chosen])
+
+    def _key_probe_lock_for(self, key_host: str) -> threading.Lock:
+        """The lock that serializes header probing for one key host."""
+        with self._key_probe_locks_guard:
+            return self._key_probe_locks.setdefault(key_host, threading.Lock())
+
+    def _probe_key_headers(
+        self,
+        key_url: str,
+        key_host: str,
+        candidates: List[tuple],
+    ) -> bytes:
+        """Try each candidate once and remember the outcome for this host."""
+        rejection = None
+        for name, headers in candidates:
+            if rejection is not None:
+                # A refused header set is never worth sending again. Settle on
+                # the fallback before trying it, so a 429, 5xx or transport
+                # error on it does not make every later key fetch repeat the
+                # refused request against a host that is already struggling.
+                self._key_strategy_by_host[key_host] = candidates[-1][0]
+            try:
+                key = self._fetch_key_once(key_url, headers)
+            except _KeyHeadersRejected as exc:
+                rejection = exc
+                logger.info(f"AES-128 key refused Referer strategy: {name}")
+                continue
+            self._key_strategy_by_host[key_host] = name
+            logger.info(f"Found working key Referer strategy: {name}")
+            return key
+        # Refused both ways, so the Referer is not the deciding factor. Settle
+        # on the last candidate: the outer segment retries must not repeat the
+        # probe and double the traffic to a host that is already refusing us.
+        self._key_strategy_by_host[key_host] = candidates[-1][0]
+        raise rejection
+
+    def _fetch_key_once(self, key_url: str, request_headers: Dict) -> bytes:
+        """Perform one bounded network fetch with one header set."""
 
         # v2.4.1 (Codex adversarial review): per-host header overrides from
         # HOST_HEADERS_FILE must apply to AES key fetches too, not just to
@@ -967,27 +1104,6 @@ class SegmentDownloader:
         if key_host:
             with self._touched_hosts_lock:
                 self._touched_hosts.add(key_host)
-        request_headers = self._captured_headers_for_target(
-            self.headers,
-            key_url,
-        )
-        if (
-            self.m3u8_url
-            and self.referer_trust_base
-            and is_trusted_for_captured_headers(
-                key_url,
-                self.referer_trust_base,
-            )
-        ):
-            _replace_header_ci(
-                request_headers, "Referer", self.m3u8_url,
-            )
-            playlist_parts = urlparse(self.m3u8_url)
-            _replace_header_ci(
-                request_headers,
-                "Origin",
-                f"{playlist_parts.scheme}://{playlist_parts.netloc}",
-            )
 
         # Rotating-key playlists can use a distinct URI on every segment, so
         # per-URL single-flight alone does not bound same-host key traffic.
@@ -1015,8 +1131,13 @@ class SegmentDownloader:
                 timeout=self.timeout,
                 stream=True,
                 request_slot=self._host_request_slot,
-                headers_for_url=self._headers_for_redirect_hop,
+                headers_for_url=self._key_headers_for_hop,
             )
+            status = response.status_code
+            if status in self._KEY_HEADER_REJECTION_STATUSES:
+                raise _KeyHeadersRejected(
+                    f"AES-128 key request rejected: HTTP {status}"
+                )
             response.raise_for_status()
             try:
                 declared = int(response.headers.get("Content-Length", ""))
