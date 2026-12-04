@@ -98,6 +98,30 @@ function makeChromeStub(callOrder) {
 
 
 describe('runBrowserSideJob: DNR install precedes manifest fetch', () => {
+  it('keeps the existing NAS planner fallback when a browser cannot read a redirected manifest', async () => {
+    const calls = [];
+    const ctx = loadScriptIntoContext(BACKGROUND_SCRIPT, { chrome: makeChromeStub(calls), fetch: vi.fn(async () => ({ ok: false, status: 403, text: async () => 'planner refused' })) });
+    ctx._wv2nasFetchManifestInBrowser = async () => null;
+    await expect(ctx.runBrowserSideJob({ nasEndpoint: 'http://nas.example:52052', apiKey: 'test',
+      requestBody: { url: 'https://media.example/redirect.m3u8', headers: {} }, pageUrl: 'https://media.example/watch',
+      trustedCdnSuffixes: [] })).rejects.toThrow();
+    const init = ctx.fetch.mock.calls.find(([url]) => String(url).endsWith('/api/jobs/init'));
+    expect(init).toBeDefined();
+    expect(JSON.parse(init[1].body).url).toBe('https://media.example/redirect.m3u8');
+  });
+  it('fails closed without creating a NAS job when an unmatched alternative cannot be validated', async () => {
+    for (const body of [null, { manifest_text: '<html>Login</html>' }, { manifest_text: '<html><script>\"<MPD>\"</script></html>' }, { manifest_text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild.m3u8\n' }]) {
+      const calls = [], fetchStub = vi.fn();
+      const ctx = loadScriptIntoContext(BACKGROUND_SCRIPT, { chrome: makeChromeStub(calls), fetch: fetchStub });
+      ctx._wv2nasFetchManifestInBrowser = async () => body;
+      await expect(ctx.runBrowserSideJob({
+        nasEndpoint: 'http://nas.example:52052', apiKey: 'test',
+        requestBody: { url: 'https://protected.example/master.m3u8', headers: {} },
+        pageUrl: 'https://protected.example/watch', title: 'test', formatHint: 'm3u8', requireManifestValidation: true,
+      })).rejects.toThrow('could not be validated');
+      expect(fetchStub).not.toHaveBeenCalled();
+    }
+  });
   let ctx;
   let callOrder;
 
@@ -1182,4 +1206,43 @@ describe('sendToNAS: routes URLs that would 422 directly to NAS-direct', () => {
     const body = JSON.parse(downloadReq.opts.body);
     expect(body.url).toBe(freshUrl);
   });
+  it('validates explicitly opted-in unknown rows but keeps ordinary sends on the existing path', async () => {
+    setupCtx({ nasEndpoint: 'http://nas.local:52052', apiKey: 'test', useBrowserSide: true });
+    const run = vi.fn(async () => {}); ctx.runBrowserSideJob = run;
+    const url = 'https://media.example/master.m3u8';
+    await ctx.sendToNAS(url, 'video', 'https://media.example/watch', 42);
+    expect(run.mock.calls[0][0].requireManifestValidation).toBe(false);
+    await ctx.sendToNAS(url, 'video', 'https://media.example/watch', 42, { validateUnmatchedManifest: true });
+    expect(run.mock.calls[1][0].requireManifestValidation).toBe(true);
+  });
+  it('accepts the explicit option only from this extension side panel, never a content frame', async () => {
+    setupCtx({ nasEndpoint: 'http://nas.local:52052', apiKey: 'test', useBrowserSide: true });
+    const listeners = [];
+    ctx.chrome.runtime.onMessage.addListener = fn => listeners.push(fn);
+    // Load a fresh worker so the test observes the actual registered listener.
+    const chrome = ctx.chrome;
+    const worker = loadScriptIntoContext(BACKGROUND_SCRIPT, { chrome, fetch: ctx.fetch });
+    worker.sendToNAS = vi.fn(async () => ({ success: true }));
+    const request = { action: 'sendToNAS', url: 'https://media.example/master.m3u8', tabId: 42, validateUnmatchedManifest: true };
+    for (const sender of [
+      { id: chrome.runtime.id, url: 'https://page.example/frame', tab: { id: 42 } },
+      { id: chrome.runtime.id, url: chrome.runtime.getURL('options/options.html') },
+      { id: chrome.runtime.id, url: chrome.runtime.getURL('sidepanel.html') },
+    ]) {
+      for (const listener of listeners) listener(request, sender, () => {});
+      await Promise.resolve();
+    }
+    expect(worker.sendToNAS.mock.calls.map(call => call[4].validateUnmatchedManifest)).toEqual([false, false, true]);
+  });
+
+  it.each([
+    ['https://media.example/master.m3u8', 'https://media.example/watch', false],
+    ['http://media.example/master.m3u8', 'http://media.example/watch', true],
+  ])('does not downgrade explicit validation to NAS-direct for %s', async (url, pageUrl, useBrowserSide) => {
+    setupCtx({ nasEndpoint: 'http://nas.local:52052', apiKey: 'test', useBrowserSide });
+    const result = await ctx.sendToNAS(url, 'video', pageUrl, 42, { validateUnmatchedManifest: true });
+    expect(result.success).toBe(false);
+    expect(fetchCalls.some(url => url.endsWith('/api/download'))).toBe(false);
+  });
+
 });

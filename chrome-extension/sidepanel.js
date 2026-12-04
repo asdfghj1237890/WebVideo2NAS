@@ -51,6 +51,7 @@ const BROWSER_JOB_PHASE = {
 };
 let expandedErrorIds = new Set();
 let activeTabId = null;
+let validateUnmatchedManifests = false;
 let loadDetectedUrlsSeq = 0;
 // Every NAS request goes through these. See sidepanelCore for the reasoning:
 // nine review passes found the same defect — a mutable settings object read
@@ -434,6 +435,10 @@ function applyUiLanguage() {
 }
 
 function localizeStaticText() {
+  const validationLabel = document.getElementById('validateUnmatchedLabel');
+  if (validationLabel) validationLabel.textContent = t('validation.label');
+  const validationOption = document.getElementById('validateUnmatchedOption');
+  if (validationOption) validationOption.title = t('validation.help');
   renderProfileSwitcher();
   const refreshBtn = document.getElementById('refreshBtn');
   if (refreshBtn) refreshBtn.setAttribute('title', t('btn.refresh.title'));
@@ -978,6 +983,10 @@ function transferSummaryHtml(transfer) {
 }
 
 function setupEventListeners() {
+  document.getElementById('validateUnmatchedManifests')?.addEventListener('change', (event) => {
+    validateUnmatchedManifests = event.target.checked === true;
+    renderDetectedUrls({ keepPulse: false });
+  });
   document.getElementById('settingsBtn').addEventListener('click', openSettings);
   document.getElementById('manageProfilesBtn')?.addEventListener('click', openSettings);
   document.getElementById('profileSelect')?.addEventListener('change', (event) => {
@@ -1066,6 +1075,10 @@ function setupEventListeners() {
   }
 
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (tabId === activeTabId && changeInfo.status === 'loading') {
+      resetManifestValidation();
+      renderDetectedUrls({ keepPulse: false });
+    }
     if (changeInfo.status === 'complete') {
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         if (tabs[0] && tabs[0].id === tabId) {
@@ -1092,11 +1105,13 @@ function setupEventListeners() {
       const needsThemeUpdate = !!changes.uiTheme;
 
       if (needsProfileUpdate) {
+        resetManifestValidation();
         if (!profileSwitchPending) setProfileFeedback('');
         for (const key of ['nasEndpoint', 'apiKey', 'nasOutputSubdir', 'nasProfiles', 'activeProfileId']) {
           if (changes[key]) settings[key] = changes[key].newValue;
         }
         renderProfileSwitcher();
+        renderDetectedUrls({ keepPulse: false });
       }
 
       if (needsUiUpdate) {
@@ -1115,6 +1130,7 @@ function setupEventListeners() {
         // detected tiles so previously-hidden ones (or vice versa)
         // pop in/out without waiting for the next detection event.
         settings.useBrowserSide = changes.useBrowserSide.newValue;
+        resetManifestValidation();
         applyModeBadge();
         renderDetectedUrls({ keepPulse: false });
       }
@@ -1338,6 +1354,7 @@ function loadDetectedUrls() {
     activeTabId = newTabId;
 
     if (tabChanged) {
+      resetManifestValidation();
       detectedUrls = [];
       deepHits = [];
       renderDetectedUrls({ keepPulse: false });
@@ -1493,6 +1510,19 @@ function normalizeQualityFilter() {
 // complete JSON DASH track pairs (their intercepted URLs are the
 // auth material), MP4 (NAS-direct), or when the user has explicitly
 // disabled useBrowserSide.
+function shouldOfferManifestValidation() {
+  return (!settings || settings.useBrowserSide !== false) && detectedUrls.some(item => {
+    const format = (item.detectedFormat || classifyVideoType(item.url) || '').toUpperCase();
+    return !item.directDash && !item.playbackObserved && (format === 'M3U8' || format === 'MPD');
+  });
+}
+
+function resetManifestValidation() {
+  validateUnmatchedManifests = false;
+  const input = document.getElementById('validateUnmatchedManifests');
+  if (input) input.checked = false;
+}
+
 function urlInfoRequiresPlayFirst(urlInfo) {
   if (!urlInfo || !urlInfo.url) return false;
   const browserSideOn = !settings || settings.useBrowserSide !== false;
@@ -1506,7 +1536,10 @@ function urlInfoRequiresPlayFirst(urlInfo) {
   if (urlInfo.directDash) return false;
   const fmt = (urlInfo.detectedFormat || classifyVideoType(urlInfo.url) || '').toUpperCase();
   if (fmt !== 'M3U8' && fmt !== 'MPD') return false;
-  // Only observed playback lifts the gate.
+  // This is an explicit, temporary side-panel choice, not a page play event.
+  // The background validates the selected manifest before creating a NAS job.
+  if (validateUnmatchedManifests) return false;
+  // Otherwise only observed playback lifts the gate.
   //
   // It used to also lift for isNowPlaying — a click-match heuristic — and for
   // isLive. Neither is evidence a token was minted. The gate exists precisely
@@ -1581,6 +1614,8 @@ function renderDetectedUrls(opts) {
   // only ever said in a tooltip on a disabled button, which is exactly where a
   // user who does not know the rule will not look. Say it in the pane, and
   // only while it is actually blocking something.
+  const validationOption = document.getElementById('validateUnmatchedOption');
+  if (validationOption) validationOption.hidden = !shouldOfferManifestValidation();
   const playFirstHint = document.getElementById('playFirstHint');
   if (playFirstHint) {
     const blocked = detectedUrls.some((u) => urlInfoRequiresPlayFirst(u));
@@ -1651,7 +1686,7 @@ function renderDetectedUrls(opts) {
     const selClass = isSel ? ' selected' : '';
     const sentClass = isSent ? ' sent' : '';
     const interactClass = isMany ? ' selectable' : '';
-    const title = deriveTitle(urlInfo, index);
+    const title = deriveTitle(urlInfo, index) + (urlInfo.hlsSegmentHint ? ` · ${t('validation.fragment')}` : '');
     const tone = thumbColorForUrl(url, urlInfo.detectedFormat);
     const top = topQualityLabel(urlInfo);
     // Two different facts, and they had been sharing one badge that said LIVE.
@@ -1942,7 +1977,7 @@ function updateBulkBar() {
 }
 
 // ---------- Send to NAS (single + bulk + flight ghost) ----------
-async function flyToNAS(tileEl, url, pageUrl) {
+async function flyToNAS(tileEl, url, pageUrl, sendContext) {
   // Fire the actual NAS submission FIRST, before any visuals. Previously
   // sendToNAS lived inside a 700 ms setTimeout (the fly-ghost animation),
   // which created a window where the request could be lost: if the user
@@ -1953,7 +1988,7 @@ async function flyToNAS(tileEl, url, pageUrl) {
   // time the animation even starts. Do not mark the URL as sent until the
   // background confirms that NAS accepted it: submission errors used to
   // leave a permanent green/sent tile even though no task existed.
-  const sendPromise = sendToNAS(url, pageUrl);
+  const sendPromise = sendToNAS(url, pageUrl, sendContext);
   selected.delete(url);
   updateBulkBar();
 
@@ -2053,14 +2088,15 @@ function bulkSend(items) {
   }
   // Stagger the visual sends so each tile gets its own flight; cap concurrency.
   const list = ready.slice();
+  const sendContext = { tabId: activeTabId, validateUnmatchedManifest: validateUnmatchedManifests };
   const step = Math.max(40, Math.min(120, Math.floor(800 / list.length)));
   list.forEach((it, i) => {
     setTimeout(() => {
       const tile = document.querySelector(`.tile[data-url="${cssEscape(it.url)}"]`);
       if (tile) {
-        flyToNAS(tile, it.url, it.pageUrl);
+        flyToNAS(tile, it.url, it.pageUrl, sendContext);
       } else {
-        sendToNAS(it.url, it.pageUrl);
+        sendToNAS(it.url, it.pageUrl, sendContext);
       }
     }, i * step);
   });
@@ -2100,7 +2136,12 @@ async function sendMessageWithRetry(payload, maxAttempts = 4) {
   throw lastErr;
 }
 
-async function sendToNAS(url, pageUrl) {
+async function sendToNAS(url, pageUrl, context) {
+  // Preserve the user's explicit choice and source tab across storage awaits,
+  // bulk staggering, navigation and settings changes.
+  const intent = context || { tabId: activeTabId, validateUnmatchedManifest: validateUnmatchedManifests };
+  const validationRequested = intent.validateUnmatchedManifest === true;
+  const sourceTabId = intent.tabId;
   await loadSettingsFromStorage();
 
   if (!settings.nasEndpoint || !settings.apiKey) {
@@ -2129,7 +2170,8 @@ async function sendToNAS(url, pageUrl) {
       url: url,
       title: t('video.untitled'),
       pageUrl: pageUrl || '',
-      tabId: activeTabId
+      tabId: sourceTabId,
+      validateUnmatchedManifest: validationRequested,
     });
     if (!response || response.success !== true) {
       throw new Error((response && response.error) || t('toast.failedToSend'));

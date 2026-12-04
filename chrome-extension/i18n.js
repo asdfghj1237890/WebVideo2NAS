@@ -292,7 +292,11 @@
       'onboarding.coach.step1.action': 'settings',
       'onboarding.coach.step2': '2/3 · open a video page and press play',
       'onboarding.coach.step3': '3/3 · press the arrow to send it to your NAS',
-      'onboarding.coach.dismiss': 'Dismiss'
+      'onboarding.coach.dismiss': 'Dismiss',
+      "validation.label": "Validate unmatched playlists",
+      "validation.help": "Read and validate the selected playlist in this browser before sending when playback is not recognized. CDN trust restrictions still apply. Resets when changing pages.",
+      "validation.fragment": "Stream fragment (page hint)",
+
     },
     'zh-TW': {
       "job.transfer.average": "平均速度",
@@ -553,7 +557,11 @@
       'onboarding.coach.step1.action': '設定',
       'onboarding.coach.step2': '2/3 · 打開影片頁面並按播放',
       'onboarding.coach.step3': '3/3 · 按箭頭把影片送到 NAS',
-      'onboarding.coach.dismiss': '關閉'
+      'onboarding.coach.dismiss': '關閉',
+      "validation.label": "驗證未匹配的播放清單",
+      "validation.help": "播放未被辨識時，先在此瀏覽器讀取並驗證選取的播放清單再傳送。仍套用 CDN 信任限制；切換頁面後重設。",
+      "validation.fragment": "串流片段（網頁提示）",
+
     },
     'zh-CN': {
       "job.transfer.average": "平均速度",
@@ -761,7 +769,11 @@
       'onboarding.coach.step1.action': '设置',
       'onboarding.coach.step2': '2/3 · 打开视频页面并按播放',
       'onboarding.coach.step3': '3/3 · 按箭头把视频发送到 NAS',
-      'onboarding.coach.dismiss': '关闭'
+      'onboarding.coach.dismiss': '关闭',
+      "validation.label": "验证未匹配的播放列表",
+      "validation.help": "播放未被识别时，先在此浏览器读取并验证所选播放列表再发送。仍受 CDN 信任限制；切换页面后重置。",
+      "validation.fragment": "流媒体片段（网页提示）",
+
     },
     ja: {
       "job.transfer.average": "平均速度",
@@ -940,7 +952,11 @@
       'onboarding.coach.step1.action': '設定',
       'onboarding.coach.step2': '2/3 · 動画ページを開いて再生',
       'onboarding.coach.step3': '3/3 · 矢印を押して NAS に送信',
-      'onboarding.coach.dismiss': '閉じる'
+      'onboarding.coach.dismiss': '閉じる',
+      "validation.label": "未一致のプレイリストを検証",
+      "validation.help": "再生が検出されない場合、選択したプレイリストをこのブラウザで読み込み検証してから送信します。CDN の信頼制限は維持され、ページ移動時にリセットされます。",
+      "validation.fragment": "ストリーム断片（ページのヒント）",
+
     },
     ko: {
       "job.transfer.average": "평균 속도",
@@ -1119,7 +1135,11 @@
       'onboarding.coach.step1.action': '설정',
       'onboarding.coach.step2': '2/3 · 영상 페이지를 열고 재생하세요',
       'onboarding.coach.step3': '3/3 · 화살표를 눌러 NAS 로 보내세요',
-      'onboarding.coach.dismiss': '닫기'
+      'onboarding.coach.dismiss': '닫기',
+      "validation.label": "일치하지 않는 재생목록 검증",
+      "validation.help": "재생이 감지되지 않으면 선택한 재생목록을 이 브라우저에서 읽고 검증한 후 전송합니다. CDN 신뢰 제한은 유지되며 페이지 변경 시 초기화됩니다.",
+      "validation.fragment": "스트림 조각 (페이지 힌트)",
+
     },
     fr: {
       "job.transfer.average": "Vitesse moyenne",
@@ -1298,7 +1318,11 @@
       'onboarding.coach.step1.action': 'paramètres',
       'onboarding.coach.step2': '2/3 · ouvrez une page vidéo et lancez la lecture',
       'onboarding.coach.step3': '3/3 · appuyez sur la flèche pour envoyer vers le NAS',
-      'onboarding.coach.dismiss': 'Masquer'
+      'onboarding.coach.dismiss': 'Masquer',
+      "validation.label": "Valider les listes de lecture non reconnues",
+      "validation.help": "Si la lecture n’est pas reconnue, lire et valider la liste sélectionnée dans ce navigateur avant l’envoi. Les restrictions de confiance CDN restent actives. Réinitialisé au changement de page.",
+      "validation.fragment": "Fragment de flux (indication de la page)",
+
     },
     es: {
       "job.transfer.average": "Velocidad media",
@@ -1477,7 +1501,11 @@
       'onboarding.coach.step1.action': 'ajustes',
       'onboarding.coach.step2': '2/3 · abre una página de vídeo y dale a reproducir',
       'onboarding.coach.step3': '3/3 · pulsa la flecha para enviarlo al NAS',
-      'onboarding.coach.dismiss': 'Ocultar'
+      'onboarding.coach.dismiss': 'Ocultar',
+      "validation.label": "Validar listas de reproducción no reconocidas",
+      "validation.help": "Si no se detecta la reproducción, leer y validar la lista seleccionada en este navegador antes de enviarla. Se mantienen las restricciones de confianza del CDN. Se restablece al cambiar de página.",
+      "validation.fragment": "Fragmento de transmisión (indicio de la página)",
+
     },
     pt: {
       "job.transfer.average": "Velocidade média",
@@ -1656,7 +1684,11 @@
       'onboarding.coach.step1.action': 'definições',
       'onboarding.coach.step2': '2/3 · abra uma página de vídeo e carregue em reproduzir',
       'onboarding.coach.step3': '3/3 · carregue na seta para enviar para o NAS',
-      'onboarding.coach.dismiss': 'Dispensar'
+      'onboarding.coach.dismiss': 'Dispensar',
+      "validation.label": "Validar listas de reprodução não reconhecidas",
+      "validation.help": "Se a reprodução não for reconhecida, ler e validar a lista selecionada neste navegador antes do envio. As restrições de confiança do CDN continuam ativas. Redefinido ao mudar de página.",
+      "validation.fragment": "Fragmento de transmissão (indício da página)",
+
     }
   };
 

@@ -266,6 +266,10 @@
         action: 'manifestDetected',
         url: data.url,
         format: data.format,
+        manifestText: data.format === 'm3u8' && typeof data.manifestText === 'string'
+          && data.manifestText.length <= 10 * 1024 * 1024 ? data.manifestText : undefined,
+        requestedUrl: typeof data.requestedUrl === 'string' && data.requestedUrl.length <= 8192
+          ? data.requestedUrl : undefined,
         pageUrl: window.location.href,
         timestamp: Date.now()
       });

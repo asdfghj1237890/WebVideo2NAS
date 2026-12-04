@@ -387,3 +387,15 @@ MV3 service worker 30 秒 idle 就 unload。一個正在跑的 browser-side job 
 - 改 worker 那邊 → [ch 04](./04-worker-pipeline.md)
 - 改 API 跟 DB → [ch 05](./05-api-and-db.md)
 - 寫 chrome ext 測試 → [ch 06 §2](./06-testing.md#2-chrome-extension-vitest)
+
+### Advisory HLS playback matching and explicit validation
+
+Observed playlist bodies may describe segment resources with MP4 suffixes, different directories, or another CDN. A bounded per-tab graph relates exact observed media requests to playlists, excluding keys, initialization maps and preload hints from playback evidence. A page can forge these bodies: fragment hints never delete rows or suppress future URL capture, and never change credential/CDN trust.
+
+The normal play-first rule is unchanged. DOM play events from any frame do not unlock all rows. The panel-only `Validate unmatched playlists` checkbox is off by default, resets on navigation/tab changes and must be chosen explicitly. Only a message whose sender is this extension's exact `sidepanel.html` may enable validation. The background also validates when capture metadata is absent. Context-menu, automatic and ordinary sends do not enable the new preflight and keep their existing fallback. The opt-in preflight must obtain a usable HLS media playlist or MPD using existing URL/trust/redirect checks before NAS initialization; failure creates no NAS job.
+
+Replay retains up to 1,024 notifications (covering the 256-per-JSON-parse emission budget); advisory bodies exceeding the 10 MiB combined replay budget are stripped before URL records are dropped. Capture sniffs at most 500 bytes before decoding binary XHR bodies. Fetch capture announces the URL as soon as a manifest is recognized, even when deeper capture exceeds its 10 MiB/100,000-read budget. HLS analysis accepts up to 100,000 references within 10 MiB; graph caches are bounded per open tab and expire rather than evicting an unrelated tab after 32 tabs. Per-tab cache limits can reduce deep matching but never normal URL detection or the explicit validation path. Main-frame navigation and tab closure clear that tab's evidence.
+
+Reference expansion is budgeted as well as input text, and lines are scanned lazily to avoid large temporary split arrays. Partial graph analysis preserves URL capture. If initialization and media share one URL, URL-only evidence cannot distinguish their byte ranges: that URL alone does not mark playback, and explicit validation is available.
+
+The panel captures validation intent and the source tab before asynchronous settings reads or staggered bulk sends. A later tab/profile/mode change cannot silently drop that intent. If the browser path is no longer available (including legacy HTTP fallback), an explicitly requested validation fails rather than downgrading to an unvalidated NAS-direct request. The option is shown only for unmatched manifests in browser mode and resets on profile/mode changes as well.
