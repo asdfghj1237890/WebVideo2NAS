@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TIMESTAMP DEFAULT NOW(),
     started_at TIMESTAMP,
     completed_at TIMESTAMP,
+    cleared_at TIMESTAMP,
     file_size BIGINT,
     file_path TEXT,
     error_message TEXT,

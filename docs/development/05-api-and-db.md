@@ -11,6 +11,7 @@
 | `/` | GET | 無 | — | 名片 page(name + version) |
 | `/api/health` | GET | ✅ Bearer | write | DB + Redis 連線 check |
 | `/api/download` | POST | ✅ Bearer | write | 建立 download job(NAS-direct path) |
+| `/api/history/clear` | POST | ✅ Bearer | write | Soft-clear all terminal history; returns `{ "cleared": N }` |
 | `/api/jobs` | GET | ✅ Bearer | read (×6) | 列 jobs(可選 status filter) |
 | `/api/jobs/{id}` | GET | ✅ Bearer | read (×6) | 單 job 詳情 |
 | `/api/jobs/{id}` | DELETE | ✅ Bearer | write | 取消 job |
@@ -57,6 +58,7 @@ status          VARCHAR(20) NOT NULL DEFAULT 'pending'
 progress        INTEGER DEFAULT 0 CHECK (progress >= 0 AND progress <= 100)
 created_at      TIMESTAMP DEFAULT NOW()
 started_at      TIMESTAMP                          -- worker 接到 job 寫
+cleared_at      TIMESTAMP                          -- hidden terminal history; row retained for worker/reaper ownership
 completed_at    TIMESTAMP                          -- 結束時寫（成功失敗皆然）
 file_size       BIGINT                             -- bytes
 file_path       TEXT                               -- /downloads/.../foo.mp4
@@ -339,3 +341,11 @@ curl -fsS -H "Authorization: Bearer $API_KEY" http://localhost:8000/api/health
 - 寫 API 測試 → [ch 06 §4](./06-testing.md#4-api-pytest)
 - worker 跟 DB 互動細節 → [ch 04](./04-worker-pipeline.md)
 - sidepanel 怎麼用這些 endpoint → [ch 03 §2.2](./03-chrome-extension.md#22-sidepaneljs--ui)
+
+## Clear-history lifecycle
+
+`POST /api/history/clear` updates `cleared_at` only for completed/failed/cancelled rows whose marker is null. Repeated calls return zero until more jobs finish. Authentication and the write rate-limit bucket apply. No DELETE or file operation runs. The list query filters hidden terminal history before limiting, including explicit status filters; known-ID reads and worker/reaper queries keep seeing these records. A worker entering an unfinished state resets the marker. API and worker startup migrate the nullable column idempotently.
+
+The extension asks for confirmation naming the NAS and scope (all finished history, hidden error/source-page links), uses localized labels/messages in every locale, and binds request and refresh to that NAS. A slow pre-clear poll is invalidated and settled before refreshing; changing profiles must not repaint the newly selected NAS. Older APIs return 404, which is reported without claiming success.
+
+Real-schema lifecycle coverage lives in `api/tests/test_clear_history.py`. Run it with `WV2N_TEST_POSTGRES_URL` pointing to a disposable PostgreSQL 15 database; each test creates and drops a uniquely named schema from the repository's `init-db.sql`, then runs the production migrations twice. The CI Python job provides this database. No production `DATABASE_URL` fallback is used.
