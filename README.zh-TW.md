@@ -137,6 +137,8 @@ Synology UI：在 Project 點 **Action → Pull**，再 **Restart**。
 - **NAS Endpoint**：`http://<你的 NAS/Server 區網 IP>:52052`（不要填 `localhost`）
 - **API Key**：填你 `.env` 的 `API_KEY`
 
+Browser-side header rules 以 literal URL 目錄前綴與 extension initiator 限定範圍；特殊 pattern 字元仍用個別 escaped regex。每個下載最多 2,000 條（Chrome 共用上限 5,000），超額會明確失敗，不擴大信任範圍。
+
 ### `.env` 你最常需要改的
 - **API_KEY**：Extension 用來授權呼叫 API（建議 32 字元以上隨機字串）
 - **DB_PASSWORD**：PostgreSQL 密碼（建議 24 字元以上隨機字串）

@@ -3344,9 +3344,9 @@ async function _wv2nasFetchManifestInBrowser(url, dnrContext = null) {
 
 // Codex review: extend phase-1 DNR coverage to a variant URL whose
 // origin/path falls outside the master URL's filter. Reuses the same
-// per-job slot (id range [idBase, idBase+100)) — phase-1 used
-// idBase+0 (request) and idBase+50 (response). We use idBase+1 and
-// idBase+51 for the variant pair, leaving 48 free slots in the same
+// per-job slot (id range [idBase, idBase+10000)) — phase-1 used
+// idBase+0 (request) and idBase+5000 (response). We use idBase+1 and
+// idBase+5001 for the variant pair, leaving 4998 free slots in the same
 // per-job range. Phase-2's removeRuleIds covers the full ruleIds
 // list, so the variant rules get cleaned up atomically with phase-1
 // when full segment coverage replaces them.
