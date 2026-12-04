@@ -32,6 +32,8 @@
 
   const MESSAGES = {
     en: {
+      "job.nas.speed": "Download speed",
+      "job.nas.fileSize": "Total file size",
       "job.transfer.average": "Average speed",
       "job.transfer.averageHint": "Speed is successful bytes divided by the time this stage had active requests; it is not an instantaneous rate.",
       "profile.expandShort": "Expand",
@@ -295,6 +297,8 @@
       'onboarding.coach.dismiss': 'Dismiss'
     },
     'zh-TW': {
+      "job.nas.speed": "下載速度",
+      "job.nas.fileSize": "檔案總大小",
       "job.transfer.average": "平均速度",
       "job.transfer.averageHint": "速度以成功傳輸量除以該階段的活躍時間計算，並非即時速度。",
       "profile.expandShort": "展開",
@@ -556,6 +560,8 @@
       'onboarding.coach.dismiss': '關閉'
     },
     'zh-CN': {
+      "job.nas.speed": "下载速度",
+      "job.nas.fileSize": "文件总大小",
       "job.transfer.average": "平均速度",
       "job.transfer.averageHint": "速度以成功传输量除以该阶段的活跃时间计算，并非即时速度。",
       "profile.expandShort": "展开",
@@ -764,6 +770,8 @@
       'onboarding.coach.dismiss': '关闭'
     },
     ja: {
+      "job.nas.speed": "ダウンロード速度",
+      "job.nas.fileSize": "ファイルサイズ",
       "job.transfer.average": "平均速度",
       "job.transfer.averageHint": "速度は成功した転送量をこの段階の稼働時間で割った平均値で、瞬間速度ではありません。",
       "profile.expandShort": "開く",
@@ -943,6 +951,8 @@
       'onboarding.coach.dismiss': '閉じる'
     },
     ko: {
+      "job.nas.speed": "다운로드 속도",
+      "job.nas.fileSize": "전체 파일 크기",
       "job.transfer.average": "평균 속도",
       "job.transfer.averageHint": "속도는 성공한 전송량을 해당 단계의 활성 시간으로 나눈 평균값이며 순간 속도가 아닙니다.",
       "profile.expandShort": "펼치기",
@@ -1122,6 +1132,8 @@
       'onboarding.coach.dismiss': '닫기'
     },
     fr: {
+      "job.nas.speed": "Vitesse de téléchargement",
+      "job.nas.fileSize": "Taille totale du fichier",
       "job.transfer.average": "Vitesse moyenne",
       "job.transfer.averageHint": "La vitesse correspond aux octets transférés avec succès divisés par le temps actif de cette étape, et non à une vitesse instantanée.",
       "profile.expandShort": "Déplier",
@@ -1301,6 +1313,8 @@
       'onboarding.coach.dismiss': 'Masquer'
     },
     es: {
+      "job.nas.speed": "Velocidad de descarga",
+      "job.nas.fileSize": "Tamaño total del archivo",
       "job.transfer.average": "Velocidad media",
       "job.transfer.averageHint": "La velocidad es el volumen transferido correctamente dividido por el tiempo activo de esta etapa; no es una velocidad instantánea.",
       "profile.expandShort": "Expandir",
@@ -1480,6 +1494,8 @@
       'onboarding.coach.dismiss': 'Ocultar'
     },
     pt: {
+      "job.nas.speed": "Velocidade de download",
+      "job.nas.fileSize": "Tamanho total do ficheiro",
       "job.transfer.average": "Velocidade média",
       "job.transfer.averageHint": "A velocidade é o volume transferido com sucesso dividido pelo tempo ativo desta etapa, não uma velocidade instantânea.",
       "profile.expandShort": "Expandir",

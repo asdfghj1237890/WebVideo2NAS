@@ -22,7 +22,8 @@ def jobs_api(monkeypatch):
                  Column("file_path", String), Column("error_message", String))
     Table("job_metadata", metadata, Column("job_id", String, primary_key=True),
           Column("duration", Float), Column("actual_duration", Float),
-          Column("suspect_reason", String), Column("source_page", String), Column("mode", String))
+          Column("suspect_reason", String), Column("source_page", String), Column("mode", String),
+          Column("download_bytes", Integer), Column("download_seconds", Float))
     metadata.create_all(engine)
     with engine.connect() as connection:
         class Database:
@@ -90,3 +91,27 @@ def test_zero_history_still_includes_unfinished_work(jobs_api):
     add("history", "completed", 0)
     add("active", "downloading", 100)
     assert [job.id for job in read(limit=0, include_active=True)] == ["active"]
+
+
+def test_transfer_metrics_are_returned_and_live_rates_only_apply_to_nas_downloads(jobs_api, monkeypatch):
+    from sqlalchemy import text
+    import main
+    add, read, connection, jobs = jobs_api
+    for id, status in [('live', 'downloading'), ('browser', 'downloading'), ('done', 'completed')]:
+        add(id, status, 0)
+        connection.execute(text('INSERT INTO job_metadata (job_id,mode,download_bytes,download_seconds) VALUES (:id,:mode,10485760,2)'),
+                           {'id': id, 'mode': 'browser' if id == 'browser' else 'nas-direct'})
+    connection.execute(update(jobs).where(jobs.c.id == 'done').values(file_size=9000000))
+    seen = []
+    def rates(client, ids):
+        seen.extend(ids)
+        return {'live': 1.5}
+    monkeypatch.setattr(main, 'read_download_speeds', rates)
+    rows = {row.id: row for row in read(limit=50)}
+    assert seen == ['live']
+    assert rows['live'].speed == 1.5
+    assert rows['browser'].speed is None
+    assert rows['done'].speed is None
+    assert rows['done'].download_bytes == 10485760
+    assert rows['done'].download_seconds == 2
+    assert rows['done'].file_size == 9000000

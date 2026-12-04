@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS job_metadata (
     duration INTEGER,
     segment_count INTEGER,
     user_agent TEXT,
-    output_subdir TEXT
+    output_subdir TEXT,
+    download_bytes BIGINT,
+    download_seconds DOUBLE PRECISION
 );
 
 -- Config table: System configuration

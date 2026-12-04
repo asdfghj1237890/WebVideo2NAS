@@ -339,3 +339,26 @@ curl -fsS -H "Authorization: Bearer $API_KEY" http://localhost:8000/api/health
 - 寫 API 測試 → [ch 06 §4](./06-testing.md#4-api-pytest)
 - worker 跟 DB 互動細節 → [ch 04](./04-worker-pipeline.md)
 - sidepanel 怎麼用這些 endpoint → [ch 03 §2.2](./03-chrome-extension.md#22-sidepaneljs--ui)
+
+
+### NAS-direct transfer statistics
+
+Job list and detail responses include optional `speed` (MiB/s),
+`download_bytes` and `download_seconds`. Workers meter streamed media bytes
+for HLS, native DASH and direct MP4/MOV downloads. The shared meter aggregates
+parallel requests and publishes at most once per second to Redis; samples
+expire after six seconds. The API exposes live rates only during NAS-direct
+`downloading`. Missing, stale or unavailable telemetry produces `null`, not a
+fabricated rate, and telemetry errors do not fail a download.
+
+Completed jobs retain byte/time summaries in nullable `job_metadata` columns,
+added idempotently at API/worker startup. The extension computes the average
+from transferred bytes divided by elapsed download-phase time. Retried media
+bytes count toward network traffic; planning, local concatenation and muxing
+are excluded. Pauses between video and audio downloads are excluded as well.
+The ffmpeg-only DASH fallback does not report throughput.
+
+`file_size` remains the actual output size in bytes, generally known only
+once the file is complete. The extension labels it as total file size and
+formats binary units. It does not estimate unknown HLS/DASH totals. Older
+servers and existing jobs without telemetry still show size when available.
