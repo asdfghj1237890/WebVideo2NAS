@@ -10,6 +10,12 @@ import {
   _internals,
 } from '../dnrRules.js';
 
+function matches(rule, url) {
+  const c = rule.condition;
+  if (c.urlFilter) return url.startsWith(c.urlFilter.slice(1));
+  return typeof c.regexFilter === 'string' && new RegExp(c.regexFilter).test(url);
+}
+
 describe('urlsToRegexFilters', () => {
   it('groups URLs sharing origin+dir into one regex', () => {
     const filters = urlsToRegexFilters([
@@ -125,13 +131,13 @@ describe('buildHeaderRules', () => {
     });
     const { ruleIds: idsB } = buildHeaderRules({
       segmentUrls: ['https://a.example.com/v/seg.ts'],
-      referer: 'r-b', idBase: 10100,
+      referer: 'r-b', idBase: 20000,
     });
     // No overlap between the two jobs' IDs — that's the whole point.
     const intersection = idsA.filter((id) => idsB.includes(id));
     expect(intersection).toEqual([]);
     expect(Math.min(...idsA)).toBe(10000);
-    expect(Math.min(...idsB)).toBe(10100);
+    expect(Math.min(...idsB)).toBe(20000);
   });
 
   it('idBase defaults to RULE_ID_BASE when omitted', () => {
@@ -148,7 +154,7 @@ describe('buildHeaderRules', () => {
       referer: 'r',
     });
     // anchored ^ + escaped dots; `/` is literal in RE2 so no backslash.
-    expect(rules[0].condition.regexFilter).toBe('^https://a\\.b\\.c/v/.*');
+    expect(rules[0].condition.urlFilter).toBe('|https://a.b.c/v/');
   });
 
   // Codex review #8: rules built for the manifest URL pre-init must
@@ -169,8 +175,7 @@ describe('buildHeaderRules', () => {
     expect(rules.length).toBeGreaterThan(0);
     expect(ruleIds.length).toBeGreaterThan(0);
 
-    const filters = rules.map((r) => r.condition.regexFilter);
-    const matched = filters.some((rf) => new RegExp(rf).test(manifestUrl));
+    const matched = rules.some((rule) => matches(rule, manifestUrl));
     expect(matched).toBe(true);
 
     const reqRule = rules.find((r) => r.action.requestHeaders);
@@ -205,14 +210,14 @@ describe('buildHeaderRules', () => {
     // default outgoing headers.
     const reqRules = rules.filter((r) => r.action.requestHeaders);
     expect(reqRules).toHaveLength(1);
-    expect(new RegExp(reqRules[0].condition.regexFilter).test(trustedUrl)).toBe(true);
-    expect(new RegExp(reqRules[0].condition.regexFilter).test(foreignUrl)).toBe(false);
+    expect(matches(reqRules[0], trustedUrl)).toBe(true);
+    expect(matches(reqRules[0], foreignUrl)).toBe(false);
 
     // CORS-relax rules: ONLY trusted origin covered (unchanged).
     const respRules = rules.filter((r) => r.action.responseHeaders);
     expect(respRules).toHaveLength(1);
-    expect(new RegExp(respRules[0].condition.regexFilter).test(trustedUrl)).toBe(true);
-    expect(new RegExp(respRules[0].condition.regexFilter).test(foreignUrl)).toBe(false);
+    expect(matches(respRules[0], trustedUrl)).toBe(true);
+    expect(matches(respRules[0], foreignUrl)).toBe(false);
   });
 
   it('explicit empty trustedSegmentUrls produces NO CORS-relax rules at all', () => {
@@ -299,9 +304,8 @@ describe('buildHeaderRules', () => {
     expect(respRules).toHaveLength(1);
     // Both rules MATCH trusted, neither matches untrusted.
     for (const r of [...reqRules, ...respRules]) {
-      const re = new RegExp(r.condition.regexFilter);
-      expect(re.test(trusted)).toBe(true);
-      expect(re.test(untrusted)).toBe(false);
+      expect(matches(r, trusted)).toBe(true);
+      expect(matches(r, untrusted)).toBe(false);
     }
   });
 
@@ -365,9 +369,9 @@ describe('buildHeaderRules', () => {
     }
   });
 
-  it('packs more than 50 trusted URL prefixes into collision-free rules', () => {
+  it('keeps more than 500 trusted URL prefixes separate into collision-free rules', () => {
     const urls = Array.from(
-      { length: 56 },
+      { length: 501 },
       (_v, i) => `https://cdn.example.com/media/shard-${i}/seg.m4s`
     );
 
@@ -390,8 +394,8 @@ describe('buildHeaderRules', () => {
     expect(new Set(ruleIds).size).toBe(ruleIds.length);
 
     for (const url of urls) {
-      expect(requestRules.some((r) => new RegExp(r.condition.regexFilter).test(url))).toBe(true);
-      expect(responseRules.some((r) => new RegExp(r.condition.regexFilter).test(url))).toBe(true);
+      expect(requestRules.some((r) => matches(r, url))).toBe(true);
+      expect(responseRules.some((r) => matches(r, url))).toBe(true);
     }
   });
 });

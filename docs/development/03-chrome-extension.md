@@ -372,6 +372,15 @@ sidepanel.js handleBrowserJobProgress
 
 `loadRecentJobs()` 從 NAS API 拿到的 `progress=0`(API 沒這個資訊),render 前用單調 merge 重套 `liveBrowserProgress`，避免較舊的 poll 或 progress event 倒退狀態。SW 另把最多 30 筆 snapshot 寫進 `chrome.storage.session`：active snapshot 保留 5 分鐘，terminal 診斷保留 24 小時，所以 sidepanel 或 SW 重開後仍能復原。一般 manifest segment 預設 concurrency 6，Direct Range plan 預設最多 12；兩者都會依 API plan 的 `recommended_concurrency` 下修，Direct 另受 staging quota 可容納的 Range 數限制。
 
+
+### Literal CDN header rules
+
+Browser transfers use start-anchored literal `urlFilter` directory prefixes for request-header and response-header rules, scoped to the extension initiator and existing trusted CDN boundaries. Long signed paths and hundreds of directories are never packed into one compiled regex. Paths containing literal `*`, `|` or `^` retain separate escaped regex filters so pattern syntax cannot widen access. Chrome may reject such a regex; its atomic session-rule update is allowed to fail, followed by the existing per-job cleanup.
+
+Each slot reserves 10,000 IDs (5,000 per header direction) starting at 1,000,000, outside the older layouts. Recovered jobs retain their explicit cleanup IDs and slot reservation, so upgrades cannot overwrite their rules. The builder rejects more than Chrome's 5,000 session-rule budget; Chrome also enforces the remaining shared budget atomically when other jobs are active. No fallback broadens paths or trusts more hosts.
+
+For native Chrome validation, open `tests/manual/dnr-smoke.html` as a page in the unpacked extension and run the check. It installs 1,002 long literal rules, verifies they were accepted, optionally checks fake test headers against a public echo endpoint, and removes only its own temporary rule IDs. It does not change extension permissions or saved CDN trust.
+
 ### 8.5 SW 死掉怎麼辦
 
 MV3 service worker 30 秒 idle 就 unload。一個正在跑的 browser-side job 可能跨好幾次 SW restart。對策:

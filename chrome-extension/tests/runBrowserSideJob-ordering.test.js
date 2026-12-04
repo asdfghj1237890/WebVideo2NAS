@@ -81,7 +81,7 @@ function makeChromeStub(callOrder) {
           kind: 'dnr.updateSessionRules',
           addRuleIds: (args.addRules || []).map((r) => r.id),
           addRulesUrlPatterns: (args.addRules || []).map(
-            (r) => r.condition && r.condition.regexFilter
+            (r) => r.condition && (r.condition.regexFilter || r.condition.urlFilter)
           ),
           removeRuleIds: args.removeRuleIds || [],
         });
@@ -96,6 +96,12 @@ function makeChromeStub(callOrder) {
   };
 }
 
+
+function matches(rule, url) {
+  const c = rule.condition;
+  if (c.urlFilter) return url.startsWith(c.urlFilter.slice(1));
+  return typeof c.regexFilter === 'string' && new RegExp(c.regexFilter).test(url);
+}
 
 describe('runBrowserSideJob: DNR install precedes manifest fetch', () => {
   let ctx;
@@ -354,14 +360,14 @@ describe('runBrowserSideJob: DNR install precedes manifest fetch', () => {
     promise.catch(() => {});
   });
 
-  it('background DNR builder packs more than 50 trusted URL prefixes into one slot', () => {
+  it('background DNR builder keeps more than 500 trusted URL prefixes separate into one slot', () => {
     expect(ctx.__eval(`
       typeof _wv2nasBrowserPipelineCore !== 'undefined'
         && _wv2nasBuildDnrRules === _wv2nasBrowserPipelineCore.buildDnrRules
     `)).toBe(true);
 
     ctx.__testSegmentUrls = Array.from(
-      { length: 56 },
+      { length: 501 },
       (_v, i) => `https://protected.example.com/media/shard-${i}/seg.m4s`
     );
 
@@ -380,13 +386,13 @@ describe('runBrowserSideJob: DNR install precedes manifest fetch', () => {
     const ruleIds = rules.map((r) => r.id);
 
     expect(requestRules.length).toBeGreaterThan(0);
-    expect(requestRules.length).toBeLessThanOrEqual(50);
+    expect(requestRules.length).toBeLessThanOrEqual(5000);
     expect(responseRules.length).toBe(requestRules.length);
     expect(new Set(ruleIds).size).toBe(ruleIds.length);
 
     for (const url of ctx.__testSegmentUrls) {
-      expect(requestRules.some((r) => new RegExp(r.condition.regexFilter).test(url))).toBe(true);
-      expect(responseRules.some((r) => new RegExp(r.condition.regexFilter).test(url))).toBe(true);
+      expect(requestRules.some((r) => matches(r, url))).toBe(true);
+      expect(responseRules.some((r) => matches(r, url))).toBe(true);
     }
   });
 
