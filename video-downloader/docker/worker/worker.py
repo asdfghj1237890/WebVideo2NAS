@@ -1061,6 +1061,9 @@ class DownloadWorker:
         """
         try:
             updates = {"status": status}
+            # A retried job becomes visible again when work actually resumes.
+            if status not in ("completed", "failed", "cancelled"):
+                updates["cleared_at"] = None
             
             if progress is not None:
                 updates["progress"] = progress
@@ -3415,6 +3418,7 @@ def _ensure_schema() -> None:
     workers concurrently; PG handles the lock. Tolerant of failures."""
     try:
         with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMP"))
             conn.execute(text(
                 "ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS output_subdir TEXT"
             ))

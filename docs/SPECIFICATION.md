@@ -226,7 +226,8 @@ services:
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/download` | Submit new download job |
-| GET | `/api/jobs` | List all jobs |
+| GET | `/api/jobs` | List visible history and unfinished jobs |
+| POST | `/api/history/clear` | Authenticated soft-clear of all terminal history; keep videos, job rows and cleanup metadata |
 | GET | `/api/jobs/{id}` | Get job details |
 | DELETE | `/api/jobs/{id}` | Cancel/delete job |
 | GET | `/api/status` | System status |
@@ -549,3 +550,7 @@ webvideo2nas/
 ├── pics/
 └── README.md
 ```
+
+### Clearing download history
+
+The side panel confirms the selected NAS and explains that clearing includes all completed, failed and cancelled records, not just the visible page. `POST /api/history/clear` sets `jobs.cleared_at` for previously visible terminal rows and returns `{ "cleared": N }`. It never deletes jobs, metadata, files or staging. `GET /api/jobs` excludes cleared terminal rows before applying its history limit; `GET /api/jobs/{id}` remains available to workers and clients that already own the job. Resuming work clears the marker, making a retried job visible again. Physical pruning remains owned by `db_cleanup`; browser staging reapers still see the retained metadata.

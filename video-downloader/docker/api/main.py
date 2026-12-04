@@ -173,6 +173,7 @@ def _ensure_schema() -> None:
     """
     try:
         with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMP"))
             conn.execute(text(
                 "ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS output_subdir TEXT"
             ))
@@ -573,6 +574,26 @@ def submit_download(
         logger.error(f"Failed to create job: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/history/clear")
+def clear_download_history(
+    db: Session = Depends(get_db),
+    api_key: str = Depends(verify_api_key),
+):
+    """Hide terminal history without removing worker/cleanup ownership records."""
+    try:
+        result = db.execute(text(
+            "UPDATE jobs SET cleared_at = :now "
+            "WHERE status IN ('completed', 'failed', 'cancelled') AND cleared_at IS NULL"
+        ), {"now": _utcnow_naive()})
+        cleared = result.rowcount
+        db.commit()
+        return {"cleared": cleared}
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to clear download history")
+        raise HTTPException(status_code=500, detail="Could not clear download history")
+
+
 @app.get("/api/jobs", response_model=List[JobResponse])
 async def list_jobs(
     status: Optional[str] = None,
@@ -591,11 +612,12 @@ async def list_jobs(
                    j.file_size, j.file_path, j.error_message
             FROM jobs j
             LEFT JOIN job_metadata jm ON j.id = jm.job_id
+            WHERE (j.cleared_at IS NULL OR j.status NOT IN ('completed', 'failed', 'cancelled'))
         """
         params = {}
 
         if status:
-            query += " WHERE j.status = :status"
+            query += " AND j.status = :status"
             params["status"] = status
         elif include_active:
             # Apply the history limit before adding unfinished work. Sorting
@@ -603,10 +625,10 @@ async def list_jobs(
             # Keep this in one query/snapshot so a completion cannot fall
             # between separate active and history requests.
             query += """
-                WHERE j.status NOT IN ('completed', 'failed', 'cancelled')
+                AND (j.status NOT IN ('completed', 'failed', 'cancelled')
                    OR j.id IN (
-                       SELECT id FROM jobs ORDER BY created_at DESC LIMIT :limit
-                   )
+                       SELECT id FROM jobs WHERE cleared_at IS NULL ORDER BY created_at DESC LIMIT :limit
+                   ))
             """
 
         query += " ORDER BY j.created_at DESC"
