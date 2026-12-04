@@ -33,6 +33,7 @@ from browser_jobs import (
     enforce_plan_url_safety as _browser_enforce_plan_url_safety,
     staged_segment_seq_from_name as _browser_staged_segment_seq_from_name,
 )
+from shared.download_speed import read_download_speeds
 from shared.security import is_ip_public as _shared_is_ip_public
 from shared.security import resolve_host_ips as _shared_resolve_host_ips
 
@@ -173,6 +174,8 @@ def _ensure_schema() -> None:
     """
     try:
         with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS download_bytes BIGINT"))
+            conn.execute(text("ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS download_seconds DOUBLE PRECISION"))
             conn.execute(text(
                 "ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS output_subdir TEXT"
             ))
@@ -226,6 +229,11 @@ redis_client = redis.from_url(
     decode_responses=True,
     socket_connect_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
     socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
+)
+
+# Optional throughput telemetry must not stall downloads or the jobs endpoint.
+speed_redis_client = redis.from_url(
+    REDIS_URL, decode_responses=True, socket_connect_timeout=0.2, socket_timeout=0.2,
 )
 
 # Security helpers
@@ -394,6 +402,10 @@ class DownloadRequest(BaseModel):
         return self
 
 class JobResponse(BaseModel):
+    # Recent CDN-to-NAS network throughput in MiB/s; absent for other phases.
+    speed: Optional[float] = None
+    download_bytes: Optional[int] = None
+    download_seconds: Optional[float] = None
     id: str
     url: str
     title: Optional[str]
@@ -587,7 +599,7 @@ async def list_jobs(
         query = """
             SELECT j.id, j.url, j.title, j.status, j.progress, j.created_at,
                    jm.duration, jm.actual_duration, jm.suspect_reason,
-                   jm.source_page, jm.mode,
+                   jm.source_page, jm.mode, jm.download_bytes, jm.download_seconds,
                    j.file_size, j.file_path, j.error_message
             FROM jobs j
             LEFT JOIN job_metadata jm ON j.id = jm.job_id
@@ -630,10 +642,18 @@ async def list_jobs(
                 suspect_reason=row.suspect_reason,
                 source_page=row.source_page,
                 mode=row.mode,
+                download_bytes=row.download_bytes,
+                download_seconds=row.download_seconds,
                 file_size=row.file_size,
                 file_path=row.file_path,
                 error_message=row.error_message
             ))
+
+        speeds = read_download_speeds(speed_redis_client, [
+            job.id for job in jobs if job.status == "downloading" and job.mode != "browser"
+        ])
+        for job in jobs:
+            job.speed = speeds.get(job.id)
 
         if response is not None and include_active and not status:
             response.headers["X-WV2N-Active-Jobs"] = "complete"
@@ -654,7 +674,7 @@ async def get_job(
         result = db.execute(text("""
             SELECT j.id, j.url, j.title, j.status, j.progress, j.created_at,
                    jm.duration, jm.actual_duration, jm.suspect_reason,
-                   jm.source_page, jm.mode,
+                   jm.source_page, jm.mode, jm.download_bytes, jm.download_seconds,
                    j.file_size, j.file_path, j.error_message
             FROM jobs j
             LEFT JOIN job_metadata jm ON j.id = jm.job_id
@@ -665,7 +685,7 @@ async def get_job(
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
 
-        return JobResponse(
+        job = JobResponse(
             id=str(row.id),
             url=row.url,
             title=row.title,
@@ -677,10 +697,16 @@ async def get_job(
             suspect_reason=row.suspect_reason,
             source_page=row.source_page,
             mode=row.mode,
+            download_bytes=row.download_bytes,
+            download_seconds=row.download_seconds,
             file_size=row.file_size,
             file_path=row.file_path,
             error_message=row.error_message
         )
+
+        if job.status == "downloading" and job.mode != "browser":
+            job.speed = read_download_speeds(speed_redis_client, [job.id]).get(job.id)
+        return job
 
     except HTTPException:
         raise

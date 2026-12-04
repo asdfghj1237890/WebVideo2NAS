@@ -2500,6 +2500,26 @@ function isActiveStatus(s) {
   );
 }
 
+function nasTransferText(job) {
+  if (job.mode === 'browser') return '';
+  const valid = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  const size = bytes => {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let unit = 0;
+    while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit++; }
+    return `${bytes.toFixed(unit === 0 ? 0 : 2)} ${units[unit]}`;
+  };
+  const parts = [];
+  if (job.status === 'downloading' && valid(job.speed) && !jobProgressIsStale(job)) {
+    parts.push(`${t('job.nas.speed')}: ${job.speed.toFixed(2)} MiB/s`);
+  } else if (job.status === 'completed' && valid(job.download_bytes)
+      && valid(job.download_seconds) && job.download_seconds > 0) {
+    parts.push(`${t('job.transfer.average')}: ${(job.download_bytes / job.download_seconds / 1048576).toFixed(2)} MiB/s`);
+  }
+  if (valid(job.file_size)) parts.push(`${t('job.nas.fileSize')}: ${size(job.file_size)}`);
+  return parts.join(' · ');
+}
+
 function getJobInnerHtml(job) {
   const canCancel = [
     'pending', 'downloading', 'processing',
@@ -2552,10 +2572,10 @@ function getJobInnerHtml(job) {
       }${escapeHtml(job.title)}</div>
       <div class="job-meta status-${escapeHtml(job.status)}">
         <span class="status-text" data-status-text>${escapeHtml(jobStatusLabel(job))}</span>
-        ${job.status === 'downloading' && job.speed != null ? `<span class="meta-sep"> · </span><span data-speed>${escapeHtml(String(job.speed))} MB/s</span>` : ''}
         ${job.size ? `<span class="meta-sep"> · </span><span>${escapeHtml(String(job.size))}</span>` : ''}
         ${job.when ? `<span class="meta-sep"> · </span><span>${escapeHtml(String(job.when))}</span>` : ''}
       </div>
+      ${job.mode !== 'browser' ? `<div class="job-transfer" data-nas-transfer${nasTransferText(job) ? '' : ' hidden'}>${escapeHtml(nasTransferText(job))}</div>` : ''}
       ${browserTransfer ? `<details class="job-transfer" data-browser-transfer><summary data-transfer-label title="${escapeHtml(browserTransfer.title)}">${transferSummaryHtml(browserTransfer)}</summary><div class="job-transfer-detail" data-transfer-detail>${escapeHtml(browserTransfer.title)}</div></details>` : ''}
       ${showProgress ? `
         <div class="job-bar" data-job-bar>
@@ -2674,8 +2694,12 @@ function updateJobElement(el, job) {
     meta.className = `job-meta status-${job.status}`;
     const statusEl = meta.querySelector('[data-status-text]');
     if (statusEl) statusEl.textContent = jobStatusLabel(job);
-    const speedEl = meta.querySelector('[data-speed]');
-    if (speedEl && job.speed != null) speedEl.textContent = `${job.speed} MB/s`;
+  }
+  const nasTransferEl = el.querySelector('[data-nas-transfer]');
+  if (nasTransferEl) {
+    const text = nasTransferText(job);
+    nasTransferEl.textContent = text;
+    nasTransferEl.hidden = !text;
   }
   const transferEl = el.querySelector('[data-browser-transfer]');
   const transfer = browserTransferMeta(job);
