@@ -9,11 +9,12 @@
 (function installBrowserPipelineCore(root) {
   if (!root || root.WV2NASBrowserPipeline) return;
 
-  const RULE_ID_BASE = 10_000;
-  const DNR_PER_JOB_RANGE = 100;
-  const DNR_RESPONSE_RULE_ID_OFFSET = 50;
+  // A new namespace cannot collide with session rules recovered from older layouts.
+  const RULE_ID_BASE = 1_000_000;
+  const DNR_PER_JOB_RANGE = 10_000;
+  const DNR_RESPONSE_RULE_ID_OFFSET = 5_000;
   const DNR_MAX_SLOTS = 50;
-  const DNR_MAX_PACKED_REGEX_FILTER_LENGTH = 1800;
+  const DNR_MAX_SESSION_RULES = 5_000;
 
   const REQUEST_OVERRIDE_HEADERS = ['referer', 'origin', 'user-agent'];
 
@@ -42,48 +43,19 @@
     return filters;
   }
 
-  function regexFilterToPackedTerm(regexFilter) {
-    if (regexFilter.startsWith('^') && regexFilter.endsWith('.*')) {
-      return `${regexFilter.slice(1, -2)}.*`;
-    }
-    return regexFilter.startsWith('^') ? regexFilter.slice(1) : regexFilter;
-  }
-
-  function packedRegexLength(terms) {
-    if (terms.length === 1) return 1 + terms[0].length;
-    return '^(?:'.length + terms.join('|').length + ')'.length;
-  }
-
-  function packRegexFilters(regexFilters) {
-    const packed = [];
-    let current = [];
-
-    function flush() {
-      if (current.length === 0) return;
-      packed.push(current.length === 1 ? `^${current[0]}` : `^(?:${current.join('|')})`);
-      current = [];
-    }
-
-    for (const regexFilter of Array.from(new Set(regexFilters || []))) {
-      const term = regexFilterToPackedTerm(regexFilter);
-      if (
-        current.length > 0
-        && packedRegexLength([...current, term]) > DNR_MAX_PACKED_REGEX_FILTER_LENGTH
-      ) {
-        flush();
-      }
-      current.push(term);
-    }
-    flush();
-
-    return packed;
-  }
-
   function makeDnrCondition(regexFilter, initiatorDomain) {
     const cond = {
       regexFilter,
       resourceTypes: ['xmlhttprequest', 'media', 'other'],
     };
+    // urlFilter has its own pattern syntax. Only literal ASCII prefixes
+    // are interchangeable with anchored regexes; never turn *, | or ^
+    // in a real path into a wildcard/anchor. Such paths keep one regex each.
+    const prefix = regexFilter.slice(1, -2).replace(/\\([.*+?^${}()|[\]\\])/g, '$1');
+    if (/^https?:\/\//.test(prefix) && !/[|*^\x80-\uffff]/.test(prefix)) {
+      delete cond.regexFilter;
+      cond.urlFilter = '|' + prefix;
+    }
     if (initiatorDomain) {
       cond.initiatorDomains = [initiatorDomain];
     }
@@ -107,17 +79,6 @@
       .filter((regexFilter) => trustedSet.has(regexFilter));
     if (ruleFilters.length === 0) return { rules: [], ruleIds: [] };
 
-    if (ruleFilters.length > DNR_RESPONSE_RULE_ID_OFFSET) {
-      const originalFilterCount = ruleFilters.length;
-      ruleFilters = packRegexFilters(ruleFilters);
-      if (ruleFilters.length > DNR_RESPONSE_RULE_ID_OFFSET) {
-        throw new Error(
-          `Too many trusted segment URL groups (${originalFilterCount}) for DNR slot; `
-          + `packed to ${ruleFilters.length}, max ${DNR_RESPONSE_RULE_ID_OFFSET}`,
-        );
-      }
-    }
-
     const requestHeaderActions = [];
     if (referer) {
       requestHeaderActions.push({ header: 'referer', operation: 'set', value: referer });
@@ -129,6 +90,10 @@
       requestHeaderActions.push({ header: 'user-agent', operation: 'set', value: userAgent });
     }
 
+    const count = ruleFilters.length * (requestHeaderActions.length ? 2 : 1);
+    if (count > DNR_MAX_SESSION_RULES || ruleFilters.length > DNR_RESPONSE_RULE_ID_OFFSET) {
+      throw new Error(`CDN header rules require ${count} session rules; Chrome allows at most ${DNR_MAX_SESSION_RULES}. No paths were broadened or packed into regexes.`);
+    }
     const rules = [];
     let ruleId = idBase;
     for (const regexFilter of ruleFilters) {
@@ -507,7 +472,7 @@
     DNR_PER_JOB_RANGE,
     DNR_RESPONSE_RULE_ID_OFFSET,
     DNR_MAX_SLOTS,
-    DNR_MAX_PACKED_REGEX_FILTER_LENGTH,
+    DNR_MAX_SESSION_RULES,
     REQUEST_OVERRIDE_HEADERS,
     urlsToRegexFilters,
     buildHeaderRules,
@@ -530,7 +495,7 @@
     _internals: Object.freeze({
       REQUEST_OVERRIDE_HEADERS,
       RESPONSE_RULE_ID_OFFSET: DNR_RESPONSE_RULE_ID_OFFSET,
-      MAX_PACKED_REGEX_FILTER_LENGTH: DNR_MAX_PACKED_REGEX_FILTER_LENGTH,
+      MAX_SESSION_RULES: DNR_MAX_SESSION_RULES,
     }),
   });
 }((typeof globalThis !== 'undefined' && globalThis) || (typeof self !== 'undefined' && self) || this));

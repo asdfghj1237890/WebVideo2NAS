@@ -64,6 +64,8 @@ This system enables you to:
 
 
 
+CDN header rules preserve exact directory/initiator trust boundaries while using literal URL prefixes for long signed paths. If Chrome's session-rule quota is exceeded, the job reports an error rather than broadening access or combining paths into oversized regexes. Native Chrome checks are documented in `docs/development/03-chrome-extension.md`.
+
 ## Key Features
 
 ### Chrome Extension
