@@ -1005,3 +1005,9 @@ Both added via the existing idempotent `_ensure_schema()` migration in API + wor
 ## Star History
 
 If you find this project useful, please consider giving it a star! ⭐
+
+### Unmatched playlist validation
+
+The default side-panel play-first check still requires playback evidence for the selected stream. If playback is not recognized, explicitly enable **Validate unmatched playlists** in the panel and send the selected playlist. This temporary choice resets on page navigation or tab changes. The extension then reads and validates a usable HLS/DASH manifest through the existing URL, CDN trust, credential and redirect checks before creating a NAS job. A failed validation reports an error instead of silently falling back. Context-menu and automatic sends retain their existing behavior.
+
+Playlist bodies are untrusted hints. Possible stream fragments are labelled, never removed from detected results. Deep-analysis budgets do not discard normal URL detection; a large playlist can still use explicit validation.

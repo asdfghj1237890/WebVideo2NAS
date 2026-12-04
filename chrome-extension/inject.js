@@ -21,9 +21,29 @@
   // Buffer detected manifests so content.js can read them even if it loads late
   if (!window.__wv2nas_manifests) window.__wv2nas_manifests = [];
 
-  function notify(url, format) {
+  var HLS_CAPTURE_MAX_BYTES = 10 * 1024 * 1024;
+
+  function bufferDetection(data) {
+    var buf = window.__wv2nas_manifests;
+    buf.push(data);
+    var chars = buf.reduce(function(n, item) { return n + (item.manifestText || '').length; }, 0);
+    // Strip expensive advisory bodies first; never lose a URL just because
+    // another playlist is large. One JSON parse can emit 256 notifications.
+    for (var i = 0; chars > HLS_CAPTURE_MAX_BYTES && i < buf.length; i++) {
+      chars -= (buf[i].manifestText || '').length;
+      delete buf[i].manifestText;
+    }
+    while (buf.length > 1024) buf.shift();
+  }
+
+  function notify(url, format, manifestText, requestedUrl) {
     var data = { type: 'WV2NAS_MANIFEST_DETECTED', url: url, format: format };
-    window.__wv2nas_manifests.push(data);
+    if (format === 'm3u8' && typeof manifestText === 'string' && manifestText.length <= HLS_CAPTURE_MAX_BYTES) {
+      data.manifestText = manifestText;
+      try { data.requestedUrl = new URL(requestedUrl, window.location.href).href; }
+      catch (_) { data.requestedUrl = requestedUrl; }
+    }
+    bufferDetection(data);
     try {
       window.postMessage(data, '*');
     } catch (_) {}
@@ -36,7 +56,7 @@
       audio: audio,
       duration: duration
     };
-    window.__wv2nas_manifests.push(data);
+    bufferDetection(data);
     try {
       window.postMessage(data, '*');
     } catch (_) {}
@@ -49,6 +69,49 @@
     if (!url || typeof url !== 'string') return false;
     if (url.startsWith('data:') || url.startsWith('blob:') || url.startsWith('chrome')) return false;
     return true;
+  }
+
+  // Sniff the same response the player consumed. Capture bounded HLS bodies
+  // so the background can match declared segments even across CDN paths.
+  // Never fetch a playlist or a media resource on the page's behalf.
+  async function inspectFetchManifest(response, requestedUrl) {
+    var cloned = response.clone();
+    if (!cloned.body || typeof cloned.body.getReader !== 'function') return;
+    var reader = cloned.body.getReader();
+    var chunks = [], total = 0, prefix = '', format = null;
+    try {
+      for (var reads = 0; reads < 100000; reads++) {
+        var part = await reader.read();
+        if (part.value) {
+          if (prefix.length < 500) prefix += new TextDecoder().decode(part.value.slice(0, 500 - prefix.length));
+          if (!format && (prefix.length >= 500 || part.done)) {
+            format = detectFormat(prefix);
+            if (!format) return;
+            notify(response.url || requestedUrl, format);
+            if (format !== 'm3u8') return;
+          }
+          total += part.value.byteLength;
+          if (total > HLS_CAPTURE_MAX_BYTES) return;
+          chunks.push(part.value);
+        }
+        if (part.done) {
+          if (!format) {
+            format = detectFormat(prefix);
+            if (!format) return;
+            notify(response.url || requestedUrl, format);
+          }
+          if (format === 'm3u8') {
+            var all = new Uint8Array(total), offset = 0;
+            for (var i = 0; i < chunks.length; i++) { all.set(chunks[i], offset); offset += chunks[i].byteLength; }
+            notify(response.url || requestedUrl, format, new TextDecoder().decode(all), requestedUrl);
+          }
+          return;
+        }
+      }
+    } finally {
+      try { reader.cancel(); } catch (_) {}
+      try { reader.releaseLock(); } catch (_) {}
+    }
   }
 
   // Read a cloned JSON response without trusting Content-Length. HTTP/2 and
@@ -117,27 +180,14 @@
           if (!shouldInspect(url)) return;
 
           var cl = parseInt(response.headers.get('content-length') || '0', 10);
-          if (cl > SCAN_MAX_RAW_BYTES) return;
 
           var contentType = String(response.headers.get('content-type') || '').toLowerCase();
-          if (contentType.indexOf('json') !== -1) {
+          if (contentType.indexOf('json') !== -1 && (!cl || cl <= SCAN_MAX_RAW_BYTES)) {
             scanFetchJsonResponseBounded(response, SCAN_MAX_RAW_BYTES)
               .catch(function() {});
           }
 
-          var cloned = response.clone();
-          var reader = cloned.body.getReader();
-          reader.read().then(function(result) {
-            reader.cancel();
-            if (!result.value) return;
-            var snippet = new TextDecoder().decode(result.value.slice(0, 500));
-            var fmt = detectFormat(snippet);
-            if (fmt) {
-              var finalUrl = url;
-              try { finalUrl = response.url || url; } catch (_) {}
-              notify(finalUrl, fmt);
-            }
-          }).catch(function() {});
+          inspectFetchManifest(response, url).catch(function() {});
         } catch (_) {}
       }).catch(function() {});
     }
@@ -162,17 +212,28 @@
         if (!shouldInspect(url)) return;
         var text = null;
         if (xhr.responseType === '' || xhr.responseType === 'text') {
-          text = (xhr.responseText || '').substring(0, 500);
+          text = (xhr.responseText || '').substring(0, HLS_CAPTURE_MAX_BYTES + 1);
         } else if (xhr.responseType === 'json' && xhr.response) {
           scanParsedValueForDirectDash(xhr.response);
         } else if (xhr.responseType === 'arraybuffer' && xhr.response) {
-          try { text = new TextDecoder().decode(new Uint8Array(xhr.response).slice(0, 500)); } catch (_) {}
+          try {
+            var bytes = new Uint8Array(xhr.response);
+            // Binary media responses are common. Sniff before decoding any body.
+            var prefix = new TextDecoder().decode(bytes.subarray(0, 500));
+            var binaryFormat = detectFormat(prefix);
+            if (binaryFormat) {
+              notify(xhr.responseURL || url, binaryFormat);
+              if (binaryFormat === 'm3u8' && bytes.byteLength <= HLS_CAPTURE_MAX_BYTES) {
+                text = new TextDecoder().decode(bytes);
+              }
+            }
+          } catch (_) {}
         }
         if (text) {
           var fmt = detectFormat(text);
           if (fmt) {
             var finalUrl = xhr.responseURL || url;
-            notify(finalUrl, fmt);
+            notify(finalUrl, fmt, text.length <= HLS_CAPTURE_MAX_BYTES ? text : undefined, url);
           }
         }
       } catch (_) {}

@@ -252,6 +252,9 @@ Guard 由環境變數 `SSRF_GUARD` 控制,**預設為關**:
 
 ### 4.3 惡意網頁可誘發 job 提交
 
+
+**Advisory playlist bodies and explicit preflight.** Any frame can post forged manifest text. The playback graph is therefore a UI hint, not authority to delete detections, grant CDN trust or bypass URL checks. Possible fragment rows stay visible and selectable. A DOM play event does not unlock unrelated manifests. An off-by-default panel choice can request guarded manifest validation; the background checks the sender is its own `sidepanel.html` and validates even if the URL has no capture metadata. This option is not honored for content scripts or other send paths. It resets on navigation/tab changes and makes no permission, trust-list or redirect-policy changes. Body/graph budgets degrade to ordinary URL detection rather than silently removing an item.
+
 - 網頁**無法直接**對 service worker 送訊息:`manifest.json` 未設定 `externally_connectable`,
   故任意頁面無法呼叫 `chrome.runtime.sendMessage` 觸發 `action:'sendToNAS'`
   (`background.js:1952`)。

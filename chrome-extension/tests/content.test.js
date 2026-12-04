@@ -20,6 +20,16 @@ function loadContent(sendMessage) {
 }
 
 describe('content.js MAIN-world detection bridge', () => {
+  it('forwards bounded observed HLS content and the original request URL', () => {
+    const sendMessage = vi.fn(); loadContent(sendMessage);
+    window.dispatchEvent(new MessageEvent('message', { source: window, data: {
+      type: 'WV2NAS_MANIFEST_DETECTED', url: 'https://cdn.example/media.m3u8', format: 'm3u8',
+      manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
+    } }));
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'manifestDetected', manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
+    }));
+  });
   beforeEach(() => {
     document.body.innerHTML = '';
     vi.useRealTimers();
