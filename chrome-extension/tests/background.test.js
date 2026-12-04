@@ -71,6 +71,35 @@ function withFixedNow(ctx, nowMs) {
 }
 
 describe('background.js pure helpers', () => {
+  it('does not let play events in any frame unlock unrelated rows', () => {
+    const ctx = loadScriptIntoContext('background.js', { chrome: makeChromeStub() });
+    ctx.registerDetectedUrl({ tabId: 5, url: 'https://cdn.example/master.m3u8' });
+    ctx.updateTabPlaybackState(5, { videoElementId: 'ad', timestamp: Date.now() }, { frameId: 7 }, true);
+    expect(ctx.getSortedUrlsForTab(5)[0].pagePlaybackStarted).toBeUndefined();
+    expect(ctx.getSortedUrlsForTab(5)[0].playbackObserved).toBeUndefined();
+  });
+  it('matches declared playback, keeps advisory fragment rows, and clears evidence on navigation', () => {
+    const chrome = makeChromeStub(); let onRequest, onNavigation;
+    chrome.webRequest.onBeforeRequest.addListener = fn => { onRequest = fn; };
+    chrome.webNavigation.onCommitted.addListener = fn => { onNavigation = fn; };
+    const ctx = loadScriptIntoContext('background.js', { chrome, fetch: async () => ({ ok: true, json: async () => ({}) }) });
+    const segment = 'https://media.example/range/part.mp4?range=1-99';
+    const manifest = 'https://cdn.example/playlist/media.m3u8';
+    // The request arrives before inject.js finishes parsing the response.
+    onRequest({ tabId: 7, url: segment, type: 'xmlhttprequest' });
+    for (const listener of chrome.runtime.__onMessageListeners) listener({
+      action: 'manifestDetected', url: manifest, format: 'm3u8', pageUrl: 'https://page.example/watch',
+      manifestText: `#EXTM3U\n#EXTINF:4,\n${segment}\n`,
+    }, { tab: { id: 7 } }, () => {});
+    const rows = ctx.__eval('currentTabUrls[7]');
+    expect(rows).toHaveLength(2);
+    expect(rows.find(r => r.url === manifest).playbackObserved).toBe(true);
+    expect(rows.find(r => r.url === segment).hlsSegmentHint).toBe(true);
+    onRequest({ tabId: 7, url: segment, type: 'xmlhttprequest' });
+    expect(ctx.__eval('currentTabUrls[7].length')).toBe(2);
+    onNavigation({ tabId: 7, frameId: 0 });
+    expect(ctx.__eval(`hlsPlaybackTracker.evidence(7, '${manifest}')`)).toBe(0);
+  });
   it('isCandidateVideoUrl accepts m3u8/mpd/mp4/mov and rejects obvious non-video', () => {
     const ctx = loadScriptIntoContext('background.js', {
       chrome: makeChromeStub(),
@@ -1202,4 +1231,16 @@ describe('extension update check (getUpdateStatus)', () => {
     await dispatchMessage(chromeStub, { action: 'getUpdateStatus' });
     expect(fetchCalls).toHaveLength(1);
   });
+});
+
+it('updates only indexed rows after an extensionless media request', () => {
+  const chrome=makeChromeStub();let onRequest;
+  chrome.webRequest.onBeforeRequest.addListener=fn=>{onRequest=fn;};
+  const ctx=loadScriptIntoContext('background.js',{chrome});
+  const url='https://CDN.EXAMPLE/master.m3u8#player',segment='https://cdn.example/chunk?id=1';
+  ctx.registerDetectedUrl({tabId:7,url},{detectedFormat:'m3u8'});
+  ctx.__eval(`hlsPlaybackTracker.observeManifest(7,${JSON.stringify(url)},'#EXTM3U\\n#EXTINF:1,\\n'+${JSON.stringify(segment)}+'\\n')`);
+  ctx.__eval("currentTabUrls[7].push({get url(){throw Error('Scanned an unrelated row')}})");
+  expect(()=>onRequest({tabId:7,url:segment,type:'xmlhttprequest'})).not.toThrow();
+  expect(ctx.__eval('currentTabUrls[7][0].playbackObserved')).toBe(true);
 });

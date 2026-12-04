@@ -128,8 +128,10 @@ Synology UI：在 Project 點 **Action → Pull**，再 **Restart**。
 ## 使用方式（Usage）
 1. 打開你要下載的影片網站並播放影片
 2. Extension 看到 URL 或成對的 JSON DASH 軌道後，圖示/列表會出現可下載項目；不同解析度可個別篩選
-3. 點 **Send to NAS**（或類似按鈕）送出下載
+3. 點 **Send to NAS**（或類似按鈕）送出下載；若 HLS/DASH 播放仍未被辨識，可明確勾選側欄的「驗證未匹配播放清單」。此選項預設關閉，切頁、切分頁、切 profile 或模式會重設；驗證失敗不建立 NAS job，右鍵與自動提交維持既有行為。
 4. 在 Extension 介面看進度；完成後到 NAS 的 `/downloads/` 找檔案（若 profile 設了 `subdir`，則在 `/downloads/<subdir>/`）
+
+頁面提供的 HLS 內容僅作提示，用來把跨 CDN／不同路徑的實際媒體請求對應至播放清單；疑似片段仍保留在清單中，不改變 CDN 信任範圍。內容超出分析預算時仍保留一般 URL 偵測。
 
 ## 設定（Configuration）
 

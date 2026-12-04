@@ -4,6 +4,7 @@ if (typeof importScripts === 'function') {
   importScripts('nasIdentity.js');
   importScripts('browserPipelineCore.js');
   importScripts('updateCheckCore.js');
+  importScripts('hlsPlaybackCore.js');
 }
 const _wv2nasGlobalRoot = (typeof globalThis !== 'undefined' && globalThis) || this;
 const _wv2nasBrowserPipelineCore = _wv2nasGlobalRoot.WV2NASBrowserPipeline;
@@ -19,6 +20,31 @@ if (!_wv2nasUpdateCheckCore) {
 let detectedUrls = new Set();
 let currentTabUrls = {};
 let currentTabUrlKeys = {};
+const hlsPlaybackTracker = _wv2nasGlobalRoot.WV2NHlsPlayback.createTracker();
+
+const hlsRowsByTab = new Map();
+function hlsRowKey(raw) {
+  try { const url = new URL(raw); url.hash = ''; return url.href; }
+  catch (_) { return raw; }
+}
+function applyObservedHlsPlayback(tabId, urls) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  let changed = false;
+  const rows = urls ? urls.map(url => hlsRowsByTab.get(tabId)?.get(hlsRowKey(url))).filter(Boolean) : currentTabUrls[tabId] || [];
+  for (const row of rows) {
+    const at = hlsPlaybackTracker.evidence(tabId, row.url);
+    if (at && (!row.playbackObserved || at > (row.lastSegmentAt || 0))) {
+      row.playbackObserved = true; row.lastSegmentAt = at; changed = true;
+    }
+  }
+  // Page-supplied playlist bodies are advisory. Keep every detected row,
+  // even when a body claims it is a fragment; never suppress future capture.
+  for (const row of rows) {
+    const hint = !row.directDash && hlsPlaybackTracker.isMedia(tabId, row.url);
+    if (!!row.hlsSegmentHint !== hint) { row.hlsSegmentHint = hint; changed = true; }
+  }
+  if (changed) notifyDetectedUrlsUpdated(tabId);
+}
 let lastNotifyAtByTab = {};
 let deepHitsByTab = {};
 
@@ -1399,6 +1425,10 @@ function registerDetectedUrl(details, extra) {
       detectionKey,
       details.url
     );
+    if (!hlsRowsByTab.has(details.tabId)) hlsRowsByTab.set(details.tabId,new Map());
+    const rowIndex = hlsRowsByTab.get(details.tabId);
+    if (existing && existing.url !== details.url) rowIndex.delete(hlsRowKey(existing.url));
+    rowIndex.set(hlsRowKey(details.url), existing || urlInfo);
 
     if (!existing) {
       currentTabUrlKeys[details.tabId].add(detectionKey);
@@ -1439,9 +1469,16 @@ chrome.webRequest.onBeforeRequest.addListener(
   function(details) {
     if (!userSettings.autoDetect) return;
 
+    // Match every actual resource request before extension-based detection:
+    // HLS media may use .mp4, an unrelated directory/CDN, or no extension.
+    if (hlsPlaybackTracker.observeRequest(details.tabId, details.url)) {
+      applyObservedHlsPlayback(details.tabId, hlsPlaybackTracker.affectedPlaylists(details.tabId));
+    }
+
     if (isCandidateVideoUrl(details.url)) {
       console.log('Detected video URL:', details.url);
       registerDetectedUrl(details);
+      applyObservedHlsPlayback(details.tabId, [details.url]);
       return;
     }
 
@@ -1628,6 +1665,8 @@ function updateBadge(tabId) {
 
 // Clean up when tab is closed
 chrome.tabs.onRemoved.addListener((tabId) => {
+  hlsPlaybackTracker.clearTab(tabId);
+  hlsRowsByTab.delete(tabId);
   delete currentTabUrls[tabId];
   delete currentTabUrlKeys[tabId];
   delete deepHitsByTab[tabId];
@@ -1640,6 +1679,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // Clear detected URLs when page navigates or reloads
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId === 0) { // Only for main frame
+    hlsPlaybackTracker.clearTab(details.tabId);
+    hlsRowsByTab.delete(details.tabId);
     // Clear URLs for this tab on navigation/reload
     currentTabUrls[details.tabId] = [];
     currentTabUrlKeys[details.tabId] = new Set();
@@ -2189,7 +2230,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // substitution to that exact tab so multi-tab same-site sessions don't leak
 // each other's video URLs through findBestCapturedEntry. Optional — when
 // missing, substitution falls back to strict initiator equality.
-async function sendToNAS(url, pageTitle, pageUrl, sourceTabId) {
+async function sendToNAS(url, pageTitle, pageUrl, sourceTabId, options = {}) {
   try {
     const targetInfo = getDetectedUrlInfo(url, sourceTabId);
     // Codex review (P1): `getDetectedFormat()` only returns a value
@@ -2203,7 +2244,7 @@ async function sendToNAS(url, pageTitle, pageUrl, sourceTabId) {
     // Fall back to URL-suffix sniffing for the common .m3u8 / .mpd
     // case so the routing decision matches user intent. Same
     // pattern as `probeVideoMeta`, which already does this.
-    let formatHint = getDetectedFormat(url, sourceTabId);
+    let formatHint = String(getDetectedFormat(url, sourceTabId) || '').toLowerCase();
     if (!formatHint) {
       const lower = url.toLowerCase();
       if (lower.includes('.m3u8')) formatHint = 'm3u8';
@@ -2423,6 +2464,13 @@ async function sendToNAS(url, pageTitle, pageUrl, sourceTabId) {
       }
     }
 
+    const requireExplicitValidation = options.validateUnmatchedManifest === true
+      && (formatHint === 'm3u8' || formatHint === 'mpd')
+      && !requestBody.direct_dash && !targetInfo?.playbackObserved;
+    if (requireExplicitValidation && !useBrowserSide) {
+      throw new Error('Browser validation is unavailable for this send. Keep browser mode enabled and choose a supported HTTPS playlist.');
+    }
+
     if (useBrowserSide) {
       let browserSideErr = null;
       try {
@@ -2434,6 +2482,9 @@ async function sendToNAS(url, pageTitle, pageUrl, sourceTabId) {
           pageUrl,
           formatHint,
           trustedCdnSuffixes: settings.trustedCdnSuffixes,
+          // Only the explicit side-panel option changes preflight behavior.
+          // Unknown rows are validated too; other send paths keep their fallback.
+          requireManifestValidation: requireExplicitValidation,
         });
         return { success: true, mode: 'browser' };
       } catch (err) {
@@ -2620,7 +2671,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'manifestDetected') {
     const tabId = sender.tab?.id;
     const url = request.url;
-    const format = request.format;
+    const format = String(request.format || '').toLowerCase();
     if (url && format) {
       console.log('Manifest detected by content interception:', url, '->', format);
       const details = {
@@ -2633,6 +2684,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         method: 'GET'
       };
       registerDetectedUrl(details, { detectedFormat: format });
+      if (format === 'm3u8' && typeof request.manifestText === 'string') {
+        hlsPlaybackTracker.observeManifest(tabId, url, request.manifestText, request.requestedUrl);
+        applyObservedHlsPlayback(tabId);
+      }
     }
     sendResponse({ success: true });
     return;
@@ -2780,7 +2835,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     // → cookies.getAll → fetch). When the user fires Send across multiple
     // tabs in quick succession, the first 1–2 land but the later ones lose
     // their in-flight chains to SW termination and never reach the NAS.
-    sendToNAS(request.url, titleToUse, request.pageUrl, sourceTabId)
+    const sidepanelUrl = chrome.runtime.getURL
+      ? chrome.runtime.getURL('sidepanel.html') : null;
+    const explicitValidation = request.validateUnmatchedManifest === true
+      && !!sidepanelUrl && sender.id === chrome.runtime.id && sender.url === sidepanelUrl;
+    if (request.validateUnmatchedManifest === true && !explicitValidation) {
+      sendResponse({success:false,error:'Playlist validation must be requested from this extension side panel.'});
+      return;
+    }
+    sendToNAS(request.url, titleToUse, request.pageUrl, sourceTabId, {
+      validateUnmatchedManifest: explicitValidation,
+    })
       .then((result) => sendResponse(result || { success: true }))
       .catch((err) => {
         console.error('sendToNAS failed:', err);
@@ -2820,6 +2885,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       if (tabs[0]) {
         currentTabUrls[tabs[0].id] = [];
+        hlsRowsByTab.delete(tabs[0].id);
         updateBadge(tabs[0].id);
       }
     });
@@ -3966,7 +4032,7 @@ async function _wv2nasAbortBrowserJob(nasEndpoint, apiKey, jobId, reason) {
   }
 }
 
-async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, pageUrl, formatHint, trustedCdnSuffixes }) {
+async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, pageUrl, formatHint, trustedCdnSuffixes, requireManifestValidation = false }) {
   // Codex adversarial-review: SW cold-start kicks off
   // `_wv2nasInitRecovery()` which re-reserves DNR slots for surviving
   // offscreen jobs (and re-populates `_wv2nasUsedDnrSlots`). That
@@ -4099,6 +4165,15 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
       throw new Error(
         `Browser-side manifest fetch refused: ${browserFetched.reason || 'unsafe URL'}`
       );
+    }
+    if (requireManifestValidation) {
+      const text = browserFetched?.manifest_text || '';
+      const usableHls = text.trimStart().startsWith('#EXTM3U')
+        && /(?:^|\n)#(?:EXTINF:|EXT-X-PART:)/.test(text);
+      const usableDash = _wv2nasGlobalRoot.WV2NHlsPlayback.isDashManifest(text);
+      if (!browserFetched || (!usableHls && !usableDash)) {
+        throw new Error('The selected playlist could not be validated in this browser session. Reload the video page and retry, or select another stream.');
+      }
     }
     const initPayload = {
       title: requestBody.title,

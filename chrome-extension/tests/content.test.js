@@ -1,3 +1,5 @@
+import { JSDOM } from 'jsdom';
+import { TextEncoder } from 'node:util';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -20,6 +22,16 @@ function loadContent(sendMessage) {
 }
 
 describe('content.js MAIN-world detection bridge', () => {
+  it('forwards bounded observed HLS content and the original request URL', () => {
+    const sendMessage = vi.fn(); loadContent(sendMessage);
+    window.dispatchEvent(new MessageEvent('message', { source: window, data: {
+      type: 'WV2NAS_MANIFEST_DETECTED', url: 'https://cdn.example/media.m3u8', format: 'm3u8',
+      manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
+    } }));
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'manifestDetected', manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
+    }));
+  });
   beforeEach(() => {
     document.body.innerHTML = '';
     vi.useRealTimers();
@@ -94,4 +106,20 @@ describe('content.js MAIN-world detection bridge', () => {
       .filter(message => ['videoStartedPlaying', 'videoPaused', 'videoEnded'].includes(message.action));
     expect(new Set(lifecycle.map(message => message.videoElementId)).size).toBe(1);
   });
+});
+
+it('limits advisory bodies per frame without dropping URL detections', () => {
+  const dom=new JSDOM('',{runScripts:'outside-only',url:'https://page.example/'});
+  const win=dom.window, send=vi.fn(); win.chrome={runtime:{sendMessage:send}}; win.TextEncoder=TextEncoder;
+  let now=1000; win.Date.now=()=>now; win.eval(CONTENT_SRC);
+  function emit(url,text) {win.dispatchEvent(new win.MessageEvent('message',{source:win,data:{type:'WV2NAS_MANIFEST_DETECTED',url,format:'M3U8',manifestText:text}}));}
+  for(let i=0;i<6;i++) emit('https://cdn.example/'+i,'#EXTM3U\n');
+  let messages=send.mock.calls.map(([m])=>m).filter(m=>m.action==='manifestDetected');
+  expect(messages).toHaveLength(6); expect(messages.filter(m=>m.manifestText)).toHaveLength(4);
+  expect(messages.every(m=>m.format==='m3u8')).toBe(true);
+  now+=1000; emit('https://cdn.example/later','#EXTM3U\n');
+  expect(send.mock.calls.at(-1)[0].manifestText).toBe('#EXTM3U\n');
+  now+=1000; emit('https://cdn.example/large','漢'.repeat(800000));
+  expect(send.mock.calls.at(-1)[0].manifestText).toBeUndefined();
+  dom.window.close();
 });

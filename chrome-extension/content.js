@@ -259,13 +259,26 @@
   }
 
   // Forward manifest detection to background
+  let manifestBodyWindowAt = 0, manifestBodiesInWindow = 0;
   function forwardManifest(data) {
     if (!data || !data.url || !data.format) return;
+    const now = Date.now();
+    if (now - manifestBodyWindowAt >= 1000) { manifestBodyWindowAt = now; manifestBodiesInWindow = 0; }
+    const format = String(data.format).toLowerCase();
+    let body;
+    if (format === 'm3u8' && typeof data.manifestText === 'string' && manifestBodiesInWindow < 4) {
+      manifestBodiesInWindow++;
+      if (data.manifestText.length <= 2*1024*1024
+          && new TextEncoder().encode(data.manifestText).byteLength <= 2*1024*1024) body = data.manifestText;
+    }
     try {
       chrome.runtime.sendMessage({
         action: 'manifestDetected',
         url: data.url,
-        format: data.format,
+        format,
+        manifestText: body,
+        requestedUrl: typeof data.requestedUrl === 'string' && data.requestedUrl.length <= 8192
+          ? data.requestedUrl : undefined,
         pageUrl: window.location.href,
         timestamp: Date.now()
       });
