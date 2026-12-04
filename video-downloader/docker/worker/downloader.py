@@ -755,6 +755,7 @@ class SegmentDownloader:
         referer_trust_base: Optional[str] = None,
         session=None,
         require_all: bool = False,
+        byte_callback=None,
     ):
         self.segments = segments
         self.output_dir = Path(output_dir)
@@ -768,6 +769,7 @@ class SegmentDownloader:
         self.header_trust_base = header_trust_base or m3u8_url
         self.referer_trust_base = referer_trust_base or m3u8_url
         self.require_all = bool(require_all)
+        self.byte_callback = byte_callback
 
         # Cache for rotating AES-128 keys (key URI -> bytes)
         self._key_cache = {}
@@ -1908,6 +1910,8 @@ class SegmentDownloader:
                             f"limit {body_limit} bytes"
                         )
                     content.extend(chunk)
+                    if self.byte_callback is not None:
+                        self.byte_callback(len(chunk))
                 if (
                     expected_body_length is not None
                     and len(content) != expected_body_length
