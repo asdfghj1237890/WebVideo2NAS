@@ -32,6 +32,14 @@
 
   const MESSAGES = {
     en: {
+      "history.clear": "Clear history",
+      "history.tooltip": "Hide all completed, failed and cancelled history on this NAS. Keep videos and active downloads.",
+      "history.confirm": "Clear the finished entries currently shown on {nas}? Error details and source-page Re-fetch links will be hidden. Videos, active downloads and entries that finish later will be kept.",
+      "history.unsupported": "This NAS does not support clearing history yet.",
+      "history.invalidResponse": "The NAS returned an invalid clear-history response.",
+      "history.cleared": "Cleared {count} history entries. Videos kept.",
+      "history.empty": "No finished history to clear.",
+      "history.networkError": "Could not clear history. Check the NAS connection and retry.",
       "job.transfer.average": "Average speed",
       "job.transfer.averageHint": "Speed is successful bytes divided by the time this stage had active requests; it is not an instantaneous rate.",
       "profile.expandShort": "Expand",
@@ -295,6 +303,14 @@
       'onboarding.coach.dismiss': 'Dismiss'
     },
     'zh-TW': {
+      "history.clear": "清除歷史",
+      "history.tooltip": "隱藏此 NAS 上所有已完成、失敗及已取消的記錄；保留影片及進行中的下載。",
+      "history.confirm": "要清除此 NAS（{nas}）目前顯示的已結束記錄嗎？錯誤詳情與來源頁面重新擷取連結將隱藏。影片、進行中的下載與稍後結束的記錄會保留。",
+      "history.unsupported": "此 NAS 尚不支援清除歷史。",
+      "history.invalidResponse": "NAS 傳回的清除歷史回應無效。",
+      "history.cleared": "已清除 {count} 筆歷史；影片已保留。",
+      "history.empty": "沒有可清除的已結束歷史。",
+      "history.networkError": "無法清除歷史，請檢查 NAS 連線後重試。",
       "job.transfer.average": "平均速度",
       "job.transfer.averageHint": "速度以成功傳輸量除以該階段的活躍時間計算，並非即時速度。",
       "profile.expandShort": "展開",
@@ -556,6 +572,14 @@
       'onboarding.coach.dismiss': '關閉'
     },
     'zh-CN': {
+      "history.clear": "清空历史",
+      "history.tooltip": "隐藏此 NAS 上所有已完成、失败及已取消的记录；保留视频和正在下载的任务。",
+      "history.confirm": "清除此 NAS（{nas}）当前显示的已结束记录吗？错误详情和来源页面重新获取链接将隐藏。视频、正在下载的任务和稍后结束的记录会保留。",
+      "history.unsupported": "此 NAS 尚不支持清空历史。",
+      "history.invalidResponse": "NAS 返回的清空历史响应无效。",
+      "history.cleared": "已清空 {count} 条历史，视频已保留。",
+      "history.empty": "没有可清空的已结束历史。",
+      "history.networkError": "无法清空历史，请检查 NAS 连接后重试。",
       "job.transfer.average": "平均速度",
       "job.transfer.averageHint": "速度以成功传输量除以该阶段的活跃时间计算，并非即时速度。",
       "profile.expandShort": "展开",
@@ -764,6 +788,14 @@
       'onboarding.coach.dismiss': '关闭'
     },
     ja: {
+      "history.clear": "履歴を消去",
+      "history.tooltip": "この NAS の完了・失敗・キャンセル済み履歴をすべて非表示にします。動画と実行中のダウンロードは保持します。",
+      "history.confirm": "{nas} に現在表示されている終了済みの履歴を消去しますか？エラー詳細と元ページの再取得リンクは非表示になります。動画、実行中のダウンロード、後から終了する履歴は保持されます。",
+      "history.unsupported": "この NAS はまだ履歴の消去に対応していません。",
+      "history.invalidResponse": "NAS の履歴消去の応答が無効です。",
+      "history.cleared": "履歴を {count} 件消去しました。動画は保持されています。",
+      "history.empty": "消去できる終了済み履歴はありません。",
+      "history.networkError": "履歴を消去できません。NAS 接続を確認して再試行してください。",
       "job.transfer.average": "平均速度",
       "job.transfer.averageHint": "速度は成功した転送量をこの段階の稼働時間で割った平均値で、瞬間速度ではありません。",
       "profile.expandShort": "開く",
@@ -943,6 +975,14 @@
       'onboarding.coach.dismiss': '閉じる'
     },
     ko: {
+      "history.clear": "기록 지우기",
+      "history.tooltip": "이 NAS의 완료, 실패, 취소된 기록을 모두 숨깁니다. 동영상과 진행 중인 다운로드는 유지합니다.",
+      "history.confirm": "{nas}에 현재 표시된 종료 기록을 지울까요? 오류 정보와 원본 페이지 재가져오기 링크가 숨겨집니다. 동영상, 진행 중인 다운로드와 나중에 종료되는 기록은 유지됩니다.",
+      "history.unsupported": "이 NAS는 아직 기록 지우기를 지원하지 않습니다.",
+      "history.invalidResponse": "NAS의 기록 지우기 응답이 올바르지 않습니다.",
+      "history.cleared": "기록 {count}개를 지웠습니다. 동영상은 유지됩니다.",
+      "history.empty": "지울 종료된 기록이 없습니다.",
+      "history.networkError": "기록을 지울 수 없습니다. NAS 연결을 확인하고 다시 시도하세요.",
       "job.transfer.average": "평균 속도",
       "job.transfer.averageHint": "속도는 성공한 전송량을 해당 단계의 활성 시간으로 나눈 평균값이며 순간 속도가 아닙니다.",
       "profile.expandShort": "펼치기",
@@ -1122,6 +1162,14 @@
       'onboarding.coach.dismiss': '닫기'
     },
     fr: {
+      "history.clear": "Effacer l’historique",
+      "history.tooltip": "Masquer tout l’historique terminé, échoué ou annulé de ce NAS. Conserver les vidéos et les téléchargements en cours.",
+      "history.confirm": "Effacer les entrées terminées actuellement affichées sur {nas} ? Les erreurs et les liens de récupération seront masqués. Les vidéos, les téléchargements actifs et les entrées qui se terminent plus tard seront conservés.",
+      "history.unsupported": "Ce NAS ne prend pas encore en charge l’effacement de l’historique.",
+      "history.invalidResponse": "La réponse du NAS à l’effacement de l’historique est invalide.",
+      "history.cleared": "{count} entrées effacées. Vidéos conservées.",
+      "history.empty": "Aucun historique terminé à effacer.",
+      "history.networkError": "Impossible d’effacer l’historique. Vérifiez la connexion au NAS et réessayez.",
       "job.transfer.average": "Vitesse moyenne",
       "job.transfer.averageHint": "La vitesse correspond aux octets transférés avec succès divisés par le temps actif de cette étape, et non à une vitesse instantanée.",
       "profile.expandShort": "Déplier",
@@ -1301,6 +1349,14 @@
       'onboarding.coach.dismiss': 'Masquer'
     },
     es: {
+      "history.clear": "Borrar historial",
+      "history.tooltip": "Ocultar todo el historial completado, fallido o cancelado de este NAS. Conservar vídeos y descargas activas.",
+      "history.confirm": "¿Borrar las entradas finalizadas que se muestran ahora en {nas}? Se ocultarán los errores y los enlaces de recuperación. Se conservarán los vídeos, las descargas activas y las entradas que finalicen después.",
+      "history.unsupported": "Este NAS aún no permite borrar el historial.",
+      "history.invalidResponse": "La respuesta del NAS al borrar el historial no es válida.",
+      "history.cleared": "Se borraron {count} entradas. Vídeos conservados.",
+      "history.empty": "No hay historial finalizado que borrar.",
+      "history.networkError": "No se pudo borrar el historial. Comprueba la conexión al NAS e inténtalo de nuevo.",
       "job.transfer.average": "Velocidad media",
       "job.transfer.averageHint": "La velocidad es el volumen transferido correctamente dividido por el tiempo activo de esta etapa; no es una velocidad instantánea.",
       "profile.expandShort": "Expandir",
@@ -1480,6 +1536,14 @@
       'onboarding.coach.dismiss': 'Ocultar'
     },
     pt: {
+      "history.clear": "Limpar histórico",
+      "history.tooltip": "Ocultar todo o histórico concluído, com falha ou cancelado deste NAS. Manter vídeos e downloads ativos.",
+      "history.confirm": "Limpar os itens concluídos exibidos agora em {nas}? Os erros e os links de recuperação serão ocultados. Os vídeos, downloads ativos e itens que terminarem depois serão mantidos.",
+      "history.unsupported": "Este NAS ainda não permite limpar o histórico.",
+      "history.invalidResponse": "A resposta do NAS ao limpar o histórico é inválida.",
+      "history.cleared": "{count} registros limpos. Vídeos mantidos.",
+      "history.empty": "Não há histórico finalizado para limpar.",
+      "history.networkError": "Não foi possível limpar o histórico. Verifique a conexão com o NAS e tente novamente.",
       "job.transfer.average": "Velocidade média",
       "job.transfer.averageHint": "A velocidade é o volume transferido com sucesso dividido pelo tempo ativo desta etapa, não uma velocidade instantânea.",
       "profile.expandShort": "Expandir",

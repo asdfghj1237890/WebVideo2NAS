@@ -444,6 +444,11 @@ function localizeStaticText() {
 
   const detectedTitle = document.getElementById('detectedVideosTitle');
   if (detectedTitle) detectedTitle.textContent = t('section.detectedVideos');
+  const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+  if (clearHistoryBtn) {
+    clearHistoryBtn.textContent = t('history.clear');
+    clearHistoryBtn.setAttribute('title', t('history.tooltip'));
+  }
   const recentTitle = document.getElementById('recentDownloadsTitle');
   if (recentTitle) recentTitle.textContent = t('section.recentDownloads');
 
@@ -1052,6 +1057,9 @@ function setupEventListeners() {
     sortBtn.addEventListener('click', cycleJobSort);
   }
   applyJobSortLabel();
+
+  const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+  if (clearHistoryBtn) clearHistoryBtn.addEventListener('click', clearDownloadHistory);
 
   const avSubmitBtn = document.getElementById('avSubmitBtn');
   const avInput = document.getElementById('avCodeInput');
@@ -2233,6 +2241,55 @@ function withJobTarget(job, target) {
 
 function jobTargetOf(job) {
   return (job && job.__nasTarget && job.__nasTarget.id) ? job.__nasTarget : null;
+}
+
+let historyClearInFlight = false;
+
+async function clearDownloadHistory() {
+  if (historyClearInFlight) return;
+  const target = currentNasTarget();
+  if (!target) {
+    showToast(t('toast.nasNotConfigured'));
+    return;
+  }
+  // Snapshot before confirm: polling pauses while the dialog is open.
+  const jobIds = jobs.filter(job => jobTargetOf(job)?.id === target.id
+    && ['completed', 'failed', 'cancelled'].includes(job.status)).map(job => String(job.id));
+  if (!jobIds.length) { showToast(t('history.empty')); return; }
+  const button = document.getElementById('clearHistoryBtn');
+  historyClearInFlight = true;
+  if (button) button.disabled = true;
+  try {
+    if (!window.confirm(t('history.confirm', { nas: target.endpoint }))) return;
+    if (currentNasTarget()?.id !== target.id) return;
+    const { response, data } = await fetchJsonWithTimeout(
+      `${target.endpoint}/api/history/clear`,
+      { method: 'POST', headers: { 'Authorization': `Bearer ${target.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_ids: jobIds }) },
+      NAS_JOBS_TIMEOUT_MS,
+    ).catch(() => { throw new Error(t('history.networkError')); });
+    if (!response.ok) {
+      throw new Error(response.status === 404
+        ? t('history.unsupported')
+        : connectionReasonFromResponse(response));
+    }
+    if (!Number.isInteger(data?.cleared) || data.cleared < 0) {
+      throw new Error(t('history.invalidResponse'));
+    }
+    if (currentNasTarget()?.id !== target.id) return;
+    // Invalidate an older poll before refreshing so it cannot repaint cleared rows.
+    requestGuard.open('jobs');
+    if (recentJobsInFlight) await recentJobsInFlight;
+    if (currentNasTarget()?.id !== target.id) return;
+    await pollRecentJobs();
+    if (currentNasTarget()?.id !== target.id) return;
+    showToast(data.cleared ? t('history.cleared', { count: data.cleared }) : t('history.empty'));
+  } catch (error) {
+    if (currentNasTarget()?.id === target.id) showToast(error.message || t('history.networkError'));
+  } finally {
+    historyClearInFlight = false;
+    if (button) button.disabled = false;
+  }
 }
 
 function pollRecentJobs() {

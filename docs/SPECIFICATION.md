@@ -226,7 +226,8 @@ services:
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/download` | Submit new download job |
-| GET | `/api/jobs` | List all jobs |
+| GET | `/api/jobs` | List visible history and unfinished jobs |
+| POST | `/api/history/clear` | Soft-clear the supplied finished job IDs; keep videos and cleanup metadata |
 | GET | `/api/jobs/{id}` | Get job details |
 | DELETE | `/api/jobs/{id}` | Cancel/delete job |
 | GET | `/api/status` | System status |
@@ -235,6 +236,8 @@ services:
 | PUT | `/api/jobs/{id}/init/{label}` | Browser-side: upload init segment |
 | POST | `/api/jobs/{id}/finalize` | Browser-side: queue FFmpeg mux |
 | POST | `/api/jobs/{id}/abort` | Browser-side: fail job and clean staging |
+
+`POST /api/history/clear` requires `{ "job_ids": ["uuid", ...] }` (at most 1,000 IDs) and returns `{ "cleared": N }`. The panel snapshots the finished entries currently shown before asking for confirmation; entries that finish later are not included. The endpoint marks matching terminal rows with `cleared_at` and logs the affected count. It never removes files, job rows or metadata. List filtering happens before pagination; known-ID reads and staging cleanup retain access. A worker status change clears the marker, including a late completion after a reaper failure. Repeated writes of the same status leave cleared history hidden.
 
 #### 3.2.3 Download Worker Logic
 

@@ -18,7 +18,7 @@ def jobs_api(monkeypatch):
     jobs = Table("jobs", metadata,
                  Column("id", String, primary_key=True), Column("url", String),
                  Column("title", String), Column("status", String), Column("progress", Integer),
-                 Column("created_at", DateTime), Column("file_size", Integer),
+                 Column("created_at", DateTime), Column("cleared_at", DateTime), Column("file_size", Integer),
                  Column("file_path", String), Column("error_message", String))
     Table("job_metadata", metadata, Column("job_id", String, primary_key=True),
           Column("duration", Float), Column("actual_duration", Float),
