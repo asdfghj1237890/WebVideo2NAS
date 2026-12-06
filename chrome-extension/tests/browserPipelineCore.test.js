@@ -7,7 +7,7 @@ const core = globalThis.WV2NASBrowserPipeline;
 describe('browserPipelineCore shared helpers', () => {
   it('exposes DNR helpers for both module tests and classic background.js', () => {
     expect(core).toBeDefined();
-    expect(core.RULE_ID_BASE).toBe(10_000);
+    expect(core.RULE_ID_BASE).toBe(1_000_000);
     expect(typeof core.buildHeaderRules).toBe('function');
     expect(typeof core.buildDnrRules).toBe('function');
     expect(typeof core.matchesTrustedCdnSuffix).toBe('function');
@@ -28,7 +28,7 @@ describe('browserPipelineCore shared helpers', () => {
     });
 
     expect(rules).toHaveLength(2);
-    expect(rules.map((r) => r.id)).toEqual([12_300, 12_350]);
+    expect(rules.map((r) => r.id)).toEqual([12_300, 17_300]);
     expect(rules[0].action.requestHeaders.map((h) => h.header))
       .toEqual(['referer', 'origin', 'user-agent']);
     expect(rules[1].action.responseHeaders.map((h) => h.header))

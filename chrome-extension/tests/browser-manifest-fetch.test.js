@@ -303,8 +303,8 @@ https://variants.cdn.example.com/v/hi.m3u8
     expect(Array.isArray(call.addRules)).toBe(true);
     expect(call.addRules.length).toBeGreaterThanOrEqual(1);
     // The rule's regex filter must reference the variant origin/path.
-    const regex = call.addRules[0].condition.regexFilter;
-    expect(regex).toMatch(/variants\\?\.cdn\\?\.example\\?\.com/);
+    const condition = call.addRules[0].condition;
+    expect(condition.urlFilter).toContain('|https://variants.cdn.example.com/');
     // Variant rule IDs were appended to the caller's ruleIds for
     // cleanup.
     expect(dnrContext.ruleIds).toContain(10001);  // idBase + 1

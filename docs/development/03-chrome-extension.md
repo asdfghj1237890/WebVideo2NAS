@@ -356,6 +356,10 @@ Allowlist **只**放鬆 master URL 的同站檢查;hard rejections(私網 IP / l
 
 masterTrustedForDnr 也諮詢 allowlist — 不然 CORS-relax 沒裝、cross-site response 拿回來是 opaque,`manifest_text` 讀不到。
 
+Header rules 使用起點錨定的 literal `urlFilter` 目錄前綴，保留可信 CDN、extension initiator、resource types 與 header actions。含 `*`、`|`、`^` 或非 ASCII 的前綴仍使用個別 escaped regex；不再把不同目錄打包進 regex。每個下載最多 2,000 條，為其他下載保留 Chrome 共用的 5,000 條 session quota；超額明確失敗，atomic 安裝與 cleanup 維持既有行為。
+
+Rule ID 從 1,000,000 起，每個 slot 10,000 個（request/response 各 5,000）；舊 job 保留明確 cleanup ID 與 slot，不會被新 layout 覆蓋。`tests/manual/dnr-smoke.html` 只在本機 Chrome 安裝 1,002 條測試規則，逐條核對前綴、initiator、resource type 與 actions，再清除測試 namespace。無外部請求；若 cleanup 失敗，重跑會先重試清除，不影響其他 job 的規則。Release 前仍應在 Chrome 核對。
+
 ### 8.4 Progress pipeline (v3.1)
 
 NAS API 不追蹤 browser-side 上傳階段的 progress(只有 finalize 之後 worker mux 那段才追)。v3.1 改 extension 自己 push:
@@ -379,6 +383,7 @@ sidepanel.js handleBrowserJobProgress
 `transferTimings.cdn` 與 `.nas` 各自記錄成功／嘗試 bytes、已完成 request 數、失敗／取消數、in-flight 數、所有 request 的累計等待時間，以及至少一個同類 request 正在執行的 active wall time。NAS PUT retry 與 CDN fetch retry 分離：NAS 暫時失敗時會重用已抓到的 buffer，不再重抓同一個 signed range。側欄單行直接顯示兩段各自的 `MB/s` 與 active 秒數；展開後再看 request time、bytes、錯誤與實際 concurrency。
 
 `loadRecentJobs()` 從 NAS API 拿到的 `progress=0`(API 沒這個資訊),render 前用單調 merge 重套 `liveBrowserProgress`，避免較舊的 poll 或 progress event 倒退狀態。SW 另把最多 30 筆 snapshot 寫進 `chrome.storage.session`：active snapshot 保留 5 分鐘，terminal 診斷保留 24 小時，所以 sidepanel 或 SW 重開後仍能復原。一般 manifest segment 預設 concurrency 6，Direct Range plan 預設最多 12；兩者都會依 API plan 的 `recommended_concurrency` 下修，Direct 另受 staging quota 可容納的 Range 數限制。
+
 
 ### 8.5 SW 死掉怎麼辦
 
