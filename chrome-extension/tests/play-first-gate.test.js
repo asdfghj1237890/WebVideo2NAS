@@ -8,7 +8,7 @@ import { loadScriptIntoContext } from './helpers/load-script.js';
 // which is evidence that a token was issued. A user could therefore send a URL
 // that had never been made fetchable, from a page where nothing had played.
 //
-// Only observed playback lifts it now, and the rule is stated in the pane
+// Observed playback or a validated explicit send after playback lifts it, and the rule is stated in the pane
 // rather than living in a tooltip on a disabled button.
 
 let hintEl;
@@ -69,7 +69,39 @@ const hls = (extra = {}) => ({
 const withBrowserMode = (ctx, on) =>
   ctx.__eval(`settings = { useBrowserSide: ${on ? 'true' : 'false'} };`);
 
-describe('the gate lifts only for observed playback', () => {
+describe('the gate requires playback before explicit manifest validation', () => {
+  it('only allows unmatched playlists after an explicit side-panel choice', () => {
+    const ctx = makeCtx(); withBrowserMode(ctx, true);
+    expect(ctx.urlInfoRequiresPlayFirst(hls({ pagePlaybackStarted: true }))).toBe(true);
+    ctx.__eval('validateUnmatchedManifests = true');
+    expect(ctx.urlInfoRequiresPlayFirst(hls({ playbackObserved: false }))).toBe(false);
+    ctx.resetManifestValidation();
+    expect(ctx.urlInfoRequiresPlayFirst(hls({ playbackObserved: false }))).toBe(true);
+  });
+  it('only offers manual validation for unmatched manifests in browser mode', () => {
+    const ctx = makeCtx(); withBrowserMode(ctx, true);
+    ctx.__eval(`detectedUrls = ${JSON.stringify([hls()])}`);
+    expect(ctx.shouldOfferManifestValidation()).toBe(true);
+    withBrowserMode(ctx, false);
+    expect(ctx.shouldOfferManifestValidation()).toBe(false);
+    withBrowserMode(ctx, true);
+    ctx.__eval(`detectedUrls = ${JSON.stringify([hls({ playbackObserved: true })])}`);
+    expect(ctx.shouldOfferManifestValidation()).toBe(false);
+  });
+  it('preserves validation intent and source tab across an asynchronous settings read', async () => {
+    const ctx = makeCtx();
+    let resolve; const sent = [];
+    ctx.chrome.storage.sync.get = () => new Promise(r => { resolve = r; });
+    ctx.chrome.runtime.sendMessage = async payload => { sent.push(payload); return { success: true }; };
+    ctx.showToast = () => {};
+    ctx.__eval('activeTabId = 42; validateUnmatchedManifests = true');
+    const pending = ctx.sendToNAS('https://cdn.example/master.m3u8', 'https://page.example/watch');
+    ctx.resetManifestValidation(); ctx.__eval('activeTabId = 99');
+    resolve({ nasEndpoint: 'http://nas.example', apiKey: 'test', useBrowserSide: true });
+    await pending;
+    expect(sent[0].tabId).toBe(42);
+    expect(sent[0].validateUnmatchedManifest).toBe(true);
+  });
   it('holds a stream nothing has played', () => {
     const ctx = makeCtx();
     withBrowserMode(ctx, true);

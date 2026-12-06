@@ -252,6 +252,10 @@ Guard 由環境變數 `SSRF_GUARD` 控制,**預設為關**:
 
 ### 4.3 惡意網頁可誘發 job 提交
 
+- 頁面提供的播放清單 body 僅是 UI 提示，不可刪除偵測列、授予 CDN 信任或繞過 URL 檢查；任意 frame 的 play event 不會解鎖整個分頁。
+- 每 frame 每秒最多轉送 4 份、每份最多 2 MiB 的 HLS body；分析最多 20,000 個引用，分頁快取另外限制 4,096 個引用。超額保留 URL 偵測，限制不能當成安全授權。
+- 「驗證未匹配播放清單」預設關閉，只有本 extension 的 exact `sidepanel.html` sender 能啟用；其他 sender 帶驗證旗標會拒絕提交，未知 row 同樣驗證。導覽、分頁、profile 或模式改變會重設選項，不修改權限、信任清單或 redirect policy。XML prolog/comment 以線性掃描處理，避免惡意回應阻塞 service worker。
+
 - 網頁**無法直接**對 service worker 送訊息:`manifest.json` 未設定 `externally_connectable`,
   故任意頁面無法呼叫 `chrome.runtime.sendMessage` 觸發 `action:'sendToNAS'`
   (`background.js:1952`)。

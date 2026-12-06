@@ -241,10 +241,12 @@ Synology UI: open the Project → **Action → Pull** → **Restart**.
 1. Browse to any video streaming site
 2. When a video URL (M3U8/MPD/MP4/MOV) or a paired JSON DASH representation is detected, the extension side panel lists it
 3. Click extension icon to open side panel, or right-click → "Send to NAS"
-4. For browser-side HLS/DASH, press play on the page first so the player issues the current session token
+4. For browser-side HLS/DASH, press play first. If stream-specific playback is not recognized, explicitly enable **Validate unmatched playlists** in the side panel before sending. This temporary option resets on navigation, tab, profile or mode changes; validation failure does not create a NAS job. Context-menu and automatic sends keep their existing behavior.
 5. Video downloads automatically to your NAS (with cookies/headers for authenticated streams)
 6. Monitor NAS-direct or browser-side upload progress in the side panel
 7. Access completed videos in `/downloads/` (or `/downloads/<subdir>/` if a per-profile subfolder is configured)
+
+Observed HLS bodies help match exact media requests across CDN paths. Page-provided text is advisory: possible fragments stay visible, and no hint grants CDN trust. Capture and analysis budgets preserve ordinary URL detection when a body cannot be analyzed.
 
 ## Configuration
 

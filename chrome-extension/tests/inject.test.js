@@ -24,14 +24,15 @@ function createSandbox(options) {
     setInterval: () => 0,
     clearInterval: () => {},
     JSON: { parse: JSON.parse, stringify: JSON.stringify },
-    TextDecoder,
+    TextDecoder: options.TextDecoder || TextDecoder,
     Object,
     Array,
   };
   ctx.window = {
     __messages: messages,
     postMessage: (data) => messages.push(data),
-    addEventListener: () => {},
+    __listeners: {},
+    addEventListener: (name, fn) => { ctx.window.__listeners[name] = fn; },
     fetch: options.fetch || (() => Promise.resolve({})),
   };
   // Simulate hostile-page preconditions where the page has already locked
@@ -72,6 +73,93 @@ function getDirectDashMessages(ctx) {
 }
 
 describe('inject.js deepsearch JSON.parse hook (v2.3.18)', () => {
+  it('captures a bounded HLS body across split fetch chunks with final and requested URLs', async () => {
+    const text = '#EXTM3U\n#EXTINF:4,\n../range/part.mp4?range=1-99\n';
+    const response = {
+      url: 'https://cdn.example/playlist/media.m3u8',
+      headers: { get: () => null },
+      clone() {
+        const parts = [text.slice(0, 20), text.slice(20)];
+        return { body: { getReader: () => ({
+          read: async () => parts.length ? { done: false, value: new TextEncoder().encode(parts.shift()) } : { done: true },
+          cancel: async () => {}, releaseLock() {},
+        }) } };
+      },
+    };
+    const ctx = createSandbox({ fetch: async () => response });
+    await ctx.window.fetch('https://redirect.example/playlist');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(getManifestMessages(ctx)).toEqual(expect.arrayContaining([expect.objectContaining({
+      url: response.url, requestedUrl: 'https://redirect.example/playlist', manifestText: text,
+    })]));
+  });
+  it('replays the complete 256-item JSON detection budget to a late content script', () => {
+    const ctx = createSandbox();
+    ctx.JSON.parse(JSON.stringify(Array.from({ length: 256 }, (_, i) => `https://cdn.example/${i}/master.m3u8`)));
+    const captured = getManifestMessages(ctx).map(m => m.url);
+    expect(captured).toHaveLength(256);
+    ctx.window.__messages.length = 0;
+    ctx.window.__listeners.message({ data: { type: 'WV2NAS_CONTENT_READY' } });
+    expect(getManifestMessages(ctx).map(m => m.url)).toEqual(captured);
+  });
+  it('sniffs a binary XHR prefix before decoding and does not decode ordinary media bodies', () => {
+    const sizes = [];
+    class Decoder extends TextDecoder { decode(bytes, options) { sizes.push(bytes.byteLength); return super.decode(bytes, options); } }
+    const ctx = createSandbox({ TextDecoder: Decoder });
+    const xhr = new ctx.XMLHttpRequest(); xhr.open('GET', 'https://cdn.example/segment.mp4');
+    xhr.responseType = 'arraybuffer'; xhr.response = new ArrayBuffer(1024 * 1024);
+    xhr.send(); xhr.__listeners.load();
+    expect(sizes).toEqual([500]); expect(getManifestMessages(ctx)).toHaveLength(0);
+  });
+  it('keeps the manifest URL when oversized fetch capture cannot retain the body', async () => {
+    const prefix = new TextEncoder().encode('#EXTM3U\n#EXTINF:1,\nsegment.mp4\n' + ' '.repeat(500));
+    const response = { url: 'https://cdn.example/large.m3u8', headers: { get: () => null }, clone: () => ({ body: { getReader: () => {
+      const parts = [prefix, new Uint8Array(2 * 1024 * 1024)];
+      return { read: async () => parts.length ? { done: false, value: parts.shift() } : { done: true }, cancel() {}, releaseLock() {} };
+    } } }) };
+    const ctx = createSandbox({ fetch: async () => response }); await ctx.window.fetch(response.url);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(getManifestMessages(ctx).some(m => m.url === response.url)).toBe(true);
+    expect(getManifestMessages(ctx).every(m => m.manifestText === undefined)).toBe(true);
+  });
+  it('does not forward truncated oversized HLS bodies as complete playback maps', async () => {
+    const ctx = createSandbox();
+    const xhr = new ctx.XMLHttpRequest();
+    xhr.open('GET', 'https://cdn.example/media.m3u8');
+    xhr.responseType = 'text'; xhr.responseText = '#EXTM3U\n' + 'x'.repeat(10 * 1024 * 1024);
+    xhr.send(); xhr.__listeners.load();
+    expect(getManifestMessages(ctx)).toHaveLength(1);
+    expect(getManifestMessages(ctx)[0].manifestText).toBeUndefined();
+  });
+  it('does not clone responses whose declared length exceeds the main scan budget', async () => {
+    let clones = 0;
+    const response = {headers:{get:key => key === 'content-length' ? '5000000' : ''},clone(){clones++;}};
+    const ctx = createSandbox({fetch:async()=>response});
+    await ctx.window.fetch('https://cdn.example/large');
+    await new Promise(r => setTimeout(r,0));
+    expect(clones).toBe(0);
+  });
+  it('sniffs one 500-byte prefix of multibyte JSON and handles rejected cancellation', async () => {
+    let reads = 0, cancels = 0; const sizes = [];
+    class Decoder extends TextDecoder { decode(bytes,options) {sizes.push(bytes.byteLength);return super.decode(bytes,options);} }
+    const response = {headers:{get:()=>null},clone:()=>({body:{getReader:()=>({
+      read:async()=>{reads++;return {value:new TextEncoder().encode('漢'.repeat(1000)),done:false};},
+      cancel:()=>{cancels++;return Promise.reject(Error('aborted'));},releaseLock(){},
+    })}})};
+    const ctx = createSandbox({fetch:async()=>response,TextDecoder:Decoder});
+    await ctx.window.fetch('https://cdn.example/json');
+    await new Promise(r => setTimeout(r,0));
+    expect(reads).toBe(1); expect(cancels).toBe(1); expect(sizes).toEqual([500]);
+  });
+  it('handles cancellation rejection after a failed playlist read', async () => {
+    let reads=0;
+    const response={headers:{get:()=>null},clone:()=>({body:{getReader:()=>({
+      read:async()=>{if(reads++) throw Error('read aborted'); return {value:new TextEncoder().encode('#EXTM3U\n'),done:false};},
+      cancel:()=>Promise.reject(Error('cancel aborted')),releaseLock(){},
+    })}})};
+    const ctx=createSandbox({fetch:async()=>response}); await ctx.window.fetch('https://cdn.example/list');
+    await new Promise(r=>setTimeout(r,0)); expect(reads).toBe(2);
+  });
   it('detects paired JSON DASH tracks and emits one compatible codec per height', () => {
     const ctx = createSandbox();
     ctx.JSON.parse(JSON.stringify({

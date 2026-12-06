@@ -86,6 +86,8 @@ let pageThumbnailsByTab = {};      // og:image / <video poster> cache
 let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 ```
 
+觀察到的 HLS 內容可將 MP4、無副檔名或跨 CDN 的實際媒體請求對應至播放清單。以 URL index 找受影響的 row 與父播放清單，媒體請求不再逐一掃描整個偵測列表；導覽與關閉分頁會清除此狀態。每分頁快取最多 64 個播放清單、4,096 個引用，先移除 media 引用以保留 master 關係，單一 media 最多保留 2,048 個引用。頁面文字不可信，疑似片段只能標示，不能刪除 row 或阻止後續偵測。
+
 ### 2.2 sidepanel.js — UI
 
 [`sidepanel.html`](../../chrome-extension/sidepanel.html) + [`sidepanel.js`](../../chrome-extension/sidepanel.js) 構成右側欄 UI。User 點 toolbar icon 才開，關掉就 GC。
@@ -100,6 +102,8 @@ let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 
 完整 UI flow + state 變數說明在 [sidepanel.js 開頭註解](../../chrome-extension/sidepanel.js#L1-L24)。
 
+未觀察到串流播放時仍維持 play-first gate；使用者可明確勾選預設關閉的「驗證未匹配播放清單」。只有本 extension 的 `sidepanel.html` 可要求驗證，缺少 capture metadata 的 URL 也必須驗證；帶驗證旗標的其他 sender 會被拒絕。format 先轉小寫，避免大小寫使驗證失效。選項在導覽、切分頁／profile／模式時重設，非同步與 bulk send 保留原始意圖；右鍵和自動路徑不啟用此選項。XML preflight 逐段跳過 BOM、空白、宣告及註解後才檢查 MPD root，無重複回溯 regex。
+
 ### 2.3 content.js — DOM scraper + media forwarder
 
 注入到每個頁面（document_idle 階段，DOM 已 ready）。MV3 isolated world，看得到 DOM 但不能直接看頁面 JS 變數。
@@ -109,6 +113,8 @@ let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 1. **抓 og:image / `<video>.poster` / 第 N 個 video element 的 poster** → `chrome.runtime.sendMessage{action:'pageThumbnails', ...}` → background 存進 `pageThumbnailsByTab[tabId]`，sidepanel 用來顯示縮圖
 2. **接 inject.js 的媒體訊息**（透過 `window.postMessage` 跨 world 傳遞）：`WV2NAS_MANIFEST_DETECTED` forward 成 `manifestDetected`；`WV2NAS_DIRECT_DASH_DETECTED` forward 成 `directDashDetected`
 3. **偵測 user 點影片（`videoStartedPlaying`）** — 跟單純 webRequest 偵測不同，這是「user 真的看了哪個」的訊號，sidepanel 用來標 "Now Playing"
+
+每個 frame 每秒最多轉送 4 份 HLS body，UTF-8 大小最多 2 MiB；超額仍傳 URL。分析最多 20,000 個引用，解析後的 URL 展開與行數也有上限。
 
 ### 2.4 inject.js — fetch/XHR interceptor in MAIN world
 
@@ -132,6 +138,8 @@ JSON response 則走結構化 DASH 掃描（涵蓋頁面呼叫 `JSON.parse`、XH
 - 掃描有深度、節點數與 response 大小上限，避免任意大型 JSON 卡住頁面 main thread
 
 content script 比 inject.js 晚啟動（document_idle vs document_start），所以 inject.js 會 buffer 偵測結果，等 content.js 發 `WV2NAS_CONTENT_READY` 之後 replay。
+
+Fetch 維持已知 Content-Length 超過 4 MiB 就略過的規則。fetch/XHR 先嗅探第一塊的最多 500 bytes，只在辨識為 HLS 後收集最多 2 MiB body；取消 reader 的 promise rejection 會被接住。Replay 最多 1,024 筆通知與 2 MiB 內容，先移除 body 再移除 URL，足以保留單次 JSON parse 的 256 筆偵測。超出預算僅降低深度匹配，不刪除一般 URL 偵測；init/media 共用 URL 而無 byte-range 證據時不視為播放。
 
 ## 3. 訊息路由全表
 
