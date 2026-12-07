@@ -449,6 +449,11 @@ function localizeStaticText() {
 
   const detectedTitle = document.getElementById('detectedVideosTitle');
   if (detectedTitle) detectedTitle.textContent = t('section.detectedVideos');
+  const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+  if (clearHistoryBtn) {
+    clearHistoryBtn.textContent = t('history.clear');
+    clearHistoryBtn.setAttribute('title', t('history.tooltip'));
+  }
   const recentTitle = document.getElementById('recentDownloadsTitle');
   if (recentTitle) recentTitle.textContent = t('section.recentDownloads');
 
@@ -1061,6 +1066,9 @@ function setupEventListeners() {
     sortBtn.addEventListener('click', cycleJobSort);
   }
   applyJobSortLabel();
+
+  const clearHistoryBtn = document.getElementById('clearHistoryBtn');
+  if (clearHistoryBtn) clearHistoryBtn.addEventListener('click', clearDownloadHistory);
 
   const avSubmitBtn = document.getElementById('avSubmitBtn');
   const avInput = document.getElementById('avCodeInput');
@@ -2277,6 +2285,76 @@ function jobTargetOf(job) {
   return (job && job.__nasTarget && job.__nasTarget.id) ? job.__nasTarget : null;
 }
 
+let historyClearInFlight = false;
+
+function buildHistoryClearSnapshot(apiJobs) {
+  const snapshot = { created_through: '', unfinished_job_ids: [], failed_job_ids: [] };
+  for (const job of apiJobs) {
+    // The API emits naive UTC ISO timestamps. Preserve microseconds when
+    // finding and returning the newest created_at, without converting to Date.
+    if (typeof job.created_at === 'string' && job.created_at > snapshot.created_through) {
+      snapshot.created_through = job.created_at;
+    }
+    if (!['completed', 'failed', 'cancelled'].includes(job.status)) {
+      snapshot.unfinished_job_ids.push(String(job.id));
+    } else if (job.status === 'failed') {
+      snapshot.failed_job_ids.push(String(job.id));
+    }
+  }
+  return snapshot;
+}
+
+async function clearDownloadHistory() {
+  if (historyClearInFlight) return;
+  const target = currentNasTarget();
+  if (!target) {
+    showToast(t('toast.nasNotConfigured'));
+    return;
+  }
+  if (recentJobsState.targetId !== target.id || recentJobsState.lastSuccessAt == null) {
+    showToast(t('jobs.unavailable.short'));
+    return;
+  }
+  // Bind confirmation to the last complete snapshot for this NAS.
+  const snapshot = recentJobsState.clearSnapshot;
+  if (!snapshot) { showToast(t('history.unsupported')); return; }
+  if (!snapshot.created_through) { showToast(t('history.empty')); return; }
+  const button = document.getElementById('clearHistoryBtn');
+  historyClearInFlight = true;
+  if (button) button.disabled = true;
+  try {
+    if (!window.confirm(t('history.confirm', { nas: target.endpoint }))) return;
+    if (currentNasTarget()?.id !== target.id) return;
+    const { response, data } = await fetchJsonWithTimeout(
+      `${target.endpoint}/api/history/clear`,
+      { method: 'POST', headers: { 'Authorization': `Bearer ${target.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(snapshot) },
+      NAS_JOBS_TIMEOUT_MS,
+    ).catch(() => { throw new Error(t('history.networkError')); });
+    if (!response.ok) {
+      throw new Error(response.status === 404
+        ? t('history.unsupported')
+        : connectionReasonFromResponse(response));
+    }
+    if (!Number.isInteger(data?.cleared) || data.cleared < 0) {
+      throw new Error(t('history.invalidResponse'));
+    }
+    if (currentNasTarget()?.id !== target.id) return;
+    // Invalidate an older poll before refreshing so it cannot repaint cleared rows.
+    requestGuard.open('jobs');
+    if (recentJobsInFlight) await recentJobsInFlight;
+    if (currentNasTarget()?.id !== target.id) return;
+    await pollRecentJobs();
+    if (currentNasTarget()?.id !== target.id) return;
+    showToast(data.cleared ? t('history.cleared', { count: data.cleared }) : t('history.empty'));
+  } catch (error) {
+    if (currentNasTarget()?.id === target.id) showToast(error.message || t('history.networkError'));
+  } finally {
+    historyClearInFlight = false;
+    if (button) button.disabled = false;
+  }
+}
+
 function pollRecentJobs() {
   if (recentJobsInFlight) return recentJobsInFlight;
   recentJobsInFlight = loadRecentJobs()
@@ -2396,7 +2474,12 @@ async function loadRecentJobs() {
         }
       }
       jobs = mergedJobs;
-      recentJobsState = { targetId: target.id, lastSuccessAt: Date.now(), error: null };
+      recentJobsState = {
+        targetId: target.id, lastSuccessAt: Date.now(), error: null,
+        // Use NAS rows directly. Retained rows from other profiles and
+        // offscreen progress can differ from this NAS's actual job states.
+        clearSnapshot: completeActiveSnapshot ? buildHistoryClearSnapshot(apiJobs) : null,
+      };
       renderJobs();
       // This authenticated response is newer connectivity evidence than an
       // outstanding health check (including its pending settings read).

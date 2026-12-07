@@ -926,7 +926,7 @@ def _build_finalize_test_env(monkeypatch, tmp_path, *, rpush_fails=False, db_com
             CREATE TABLE jobs (
                 id TEXT PRIMARY KEY, url TEXT, title TEXT, status TEXT,
                 progress INTEGER, created_at TIMESTAMP,
-                started_at TIMESTAMP, completed_at TIMESTAMP,
+                started_at TIMESTAMP, completed_at TIMESTAMP, cleared_at TIMESTAMP,
                 file_path TEXT, file_size INTEGER, error_message TEXT,
                 retry_count INTEGER DEFAULT 0
             )

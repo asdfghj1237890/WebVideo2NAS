@@ -6,7 +6,7 @@ FastAPI application for managing web video download jobs (M3U8 and MP4)
 from fastapi import FastAPI, HTTPException, Depends, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, HttpUrl, model_validator
+from pydantic import BaseModel, Field, HttpUrl, NaiveDatetime, model_validator
 from typing import Optional, List, Dict
 from contextlib import asynccontextmanager
 import asyncio
@@ -220,6 +220,7 @@ def _ensure_schema() -> None:
             conn.execute(text(
                 "ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS last_activity TIMESTAMP"
             ))
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMP"))
     except Exception as e:
         logger.warning(f"Schema migration skipped: {e}")
 
@@ -583,6 +584,41 @@ def submit_download(
         logger.error(f"Failed to create job: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+class ClearHistoryRequest(BaseModel):
+    created_through: NaiveDatetime
+    unfinished_job_ids: List[uuid.UUID] = Field(max_length=1000)
+    failed_job_ids: List[uuid.UUID] = Field(default_factory=list, max_length=1000)
+
+
+@app.post("/api/history/clear")
+def clear_download_history(
+    request: ClearHistoryRequest,
+    db: Session = Depends(get_db),
+    api_key: str = Depends(verify_api_key),
+):
+    """Hide the supplied snapshot without removing worker/cleanup ownership records."""
+    try:
+        # Exclude jobs that were unfinished in the last list response even
+        # if they finished during confirmation. A failed row that recovered
+        # in that interval also has a new outcome the user has not seen.
+        result = db.execute(text("""
+            UPDATE jobs SET cleared_at = :now
+            WHERE created_at <= :created_through
+              AND status IN ('completed', 'failed', 'cancelled')
+              AND cleared_at IS NULL
+              AND NOT (id = ANY(CAST(:unfinished_job_ids AS uuid[])))
+              AND NOT (status <> 'failed' AND id = ANY(CAST(:failed_job_ids AS uuid[])))
+        """), {"now": _utcnow_naive(), **request.model_dump()})
+        cleared = result.rowcount
+        db.commit()
+        logger.info("Cleared %s finished history entries", cleared)
+        return {"cleared": cleared}
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to clear download history")
+        raise HTTPException(status_code=500, detail="Could not clear download history")
+
+
 @app.get("/api/jobs", response_model=List[JobResponse])
 async def list_jobs(
     status: Optional[str] = None,
@@ -601,11 +637,12 @@ async def list_jobs(
                    j.file_size, j.file_path, j.error_message
             FROM jobs j
             LEFT JOIN job_metadata jm ON j.id = jm.job_id
+            WHERE (j.cleared_at IS NULL OR j.status NOT IN ('completed', 'failed', 'cancelled'))
         """
         params = {}
 
         if status:
-            query += " WHERE j.status = :status"
+            query += " AND j.status = :status"
             params["status"] = status
         elif include_active:
             # Apply the history limit before adding unfinished work. Sorting
@@ -613,10 +650,10 @@ async def list_jobs(
             # Keep this in one query/snapshot so a completion cannot fall
             # between separate active and history requests.
             query += """
-                WHERE j.status NOT IN ('completed', 'failed', 'cancelled')
+                AND (j.status NOT IN ('completed', 'failed', 'cancelled')
                    OR j.id IN (
-                       SELECT id FROM jobs ORDER BY created_at DESC LIMIT :limit
-                   )
+                       SELECT id FROM jobs WHERE cleared_at IS NULL ORDER BY created_at DESC LIMIT :limit
+                   ))
             """
 
         query += " ORDER BY j.created_at DESC"
@@ -765,7 +802,7 @@ async def delete_job(
         # All four states' winning CAS guarantees we own the staging
         # dir — nothing else writes to it after the status flip succeeds.
         pending_cas = db.execute(text("""
-            UPDATE jobs SET status = 'cancelled', completed_at = :now
+            UPDATE jobs SET status = 'cancelled', completed_at = :now, cleared_at = NULL
             WHERE id = :job_id
               AND status IN (
                   'pending', 'browser_pending',
@@ -828,7 +865,7 @@ async def delete_job(
         # next status update and exit cleanly (or finish and overwrite
         # the cancelled flag, which mirrors pre-existing behavior).
         result = db.execute(text("""
-            UPDATE jobs SET status = 'cancelled', completed_at = :now
+            UPDATE jobs SET status = 'cancelled', completed_at = :now, cleared_at = NULL
             WHERE id = :job_id AND status IN ('downloading', 'processing')
         """), {"job_id": job_id, "now": _utcnow_naive()})
         db.commit()

@@ -1089,6 +1089,8 @@ class DownloadWorker:
             
             # Build UPDATE query - don't overwrite if job is cancelled
             set_clause = ", ".join([f"{k} = :{k}" for k in updates.keys()])
+            # A late completion after a reaper failure is new history too.
+            set_clause += ", cleared_at = CASE WHEN status != :status THEN NULL ELSE cleared_at END"
             query = f"UPDATE jobs SET {set_clause} WHERE id = :job_id AND status != 'cancelled'"
             updates["job_id"] = job_id
             
@@ -3151,7 +3153,7 @@ class DownloadWorker:
                 # Retry: put back in queue
                 logger.info(f"Retrying job {job_id} (attempt {retry_count})")
                 retry_update = self.db.execute(text("""
-                    UPDATE jobs SET retry_count = :retry_count, status = 'pending'
+                    UPDATE jobs SET retry_count = :retry_count, status = 'pending', cleared_at = NULL
                     WHERE id = :job_id AND status != 'cancelled'
                 """), {"retry_count": retry_count, "job_id": job_id})
                 self.db.commit()
@@ -3496,6 +3498,7 @@ def _ensure_schema() -> None:
             conn.execute(text(
                 "ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS last_activity TIMESTAMP"
             ))
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS cleared_at TIMESTAMP"))
     except Exception as e:
         logger.warning(f"Schema migration skipped: {e}")
 

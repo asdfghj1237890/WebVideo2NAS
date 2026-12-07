@@ -318,6 +318,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   cursor: pointer; transition: color 160ms;
 }
 .view-all:hover { color: var(--text); }
+.clear-history { margin-left: auto; margin-right: 8px; white-space: nowrap; }
+.clear-history:disabled { opacity: 0.5; cursor: wait; }
 
 /* Cross-site CDN trust list — sits between the section label and
    the detected-URLs grid. Collapsible <details> so it doesn't take
