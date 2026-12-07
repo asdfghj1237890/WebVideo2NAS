@@ -4,9 +4,29 @@ import math
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 
-TTL_SECONDS = 2 * 60 * 60
-WINDOW_SECONDS = 3.0
+import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
+
+TTL_SECONDS = 6
+WINDOW_SECONDS = 15.0
+PUBLISH_INTERVAL_SECONDS = 1.0
+
+
+def create_speed_redis_client(url, configured_timeout):
+    """Keep optional telemetry I/O short, even with a longer queue timeout."""
+    timeout = min(configured_timeout, 0.25)
+    pool = redis.ConnectionPool.from_url(url)
+    # Apply the telemetry budget after parsing any timeout in the URL.
+    pool.connection_kwargs.update(
+        decode_responses=True,
+        socket_connect_timeout=timeout,
+        socket_timeout=timeout,
+        retry=Retry(NoBackoff(), 0),
+    )
+    return redis.Redis.from_pool(pool)
 
 
 def speed_key(job_id):
@@ -14,11 +34,8 @@ def speed_key(job_id):
 
 
 class DownloadSpeedMeter:
-    """Aggregate network bytes across download threads; publish at most once/s.
+    """Count streamed media bytes and publish speed during each download phase."""
 
-    Bytes include retried response bodies. Muxing and local disk copies never
-    call add(), so they cannot masquerade as network throughput.
-    """
     def __init__(self, redis_client, job_id, *, clock=time.monotonic, wall_clock=time.time):
         self.redis = redis_client
         self.key = speed_key(job_id)
@@ -27,26 +44,33 @@ class DownloadSpeedMeter:
         self.total = 0
         self.active_since = None
         self.active_seconds = 0.0
-        self.last_publish = clock()
-        self.samples = deque([(self.last_publish, 0)])
+
+    @contextmanager
+    def measure(self):
+        """Publish only while this network phase is active, including on failure."""
+        with self.lock:
+            self.active_since = self.clock()
+            baseline = (self.active_since, self.total)
+        stop = threading.Event()
+        publisher = threading.Thread(
+            target=self._publish_until_stopped, args=(stop, baseline), daemon=True,
+        )
         try:
-            self.redis.delete(self.key)  # A retry starts with no prior attempt's sample.
-        except Exception:
-            pass
+            publisher.start()
+        except RuntimeError:
+            publisher = None  # Summary accounting still works without live telemetry.
 
-    def start(self):
-        with self.lock:
-            if self.active_since is None:
-                self.active_since = self.clock()
-                self.samples = deque([(self.active_since, self.total)])
-                self.last_publish = self.active_since
-        self._publish({"bytes_per_second": 0, "updated_at": self.wall_clock()})
-
-    def stop(self):
-        with self.lock:
-            if self.active_since is not None:
+        try:
+            yield
+        finally:
+            with self.lock:
                 self.active_seconds += max(0.0, self.clock() - self.active_since)
                 self.active_since = None
+            stop.set()
+            # Finish cleanup before assembly or a subsequent track can start.
+            # Redis uses the short telemetry budget without retries.
+            if publisher is not None:
+                publisher.join()
 
     def summary(self):
         with self.lock:
@@ -61,37 +85,40 @@ class DownloadSpeedMeter:
         if byte_count <= 0:
             return
         with self.lock:
-            now = self.clock()
             self.total += byte_count
-            # Coalesce bursts within 250ms, bounding state even on fast LANs.
-            if len(self.samples) > 1 and int(now * 4) == int(self.samples[-1][0] * 4):
-                self.samples[-1] = (now, self.total)
-            else:
-                self.samples.append((now, self.total))
-            while len(self.samples) > 1 and self.samples[1][0] <= now - WINDOW_SECONDS:
-                self.samples.popleft()
-            if now - self.last_publish < 1.0:
-                return
-            self.last_publish = now
-            start, baseline = self.samples[0]
-            elapsed = now - start
-            if elapsed <= 0:
-                return
-            sample = {"bytes_per_second": (self.total - baseline) / elapsed,
-                      "updated_at": self.wall_clock()}
-        self._publish(sample)
 
-    def _publish(self, sample):
-        # Network I/O never holds the lock used by chunk callbacks.
+    def _publish_until_stopped(self, stop, baseline):
+        samples = deque([baseline])
         try:
-            self.redis.set(self.key, json.dumps(sample), ex=TTL_SECONDS)
-        except Exception:
-            pass  # Optional telemetry cannot fail a download.
-
+            while not stop.is_set():
+                with self.lock:
+                    now, total, updated_at = self.clock(), self.total, self.wall_clock()
+                if now > samples[-1][0]:
+                    samples.append((now, total))
+                while len(samples) > 1 and samples[1][0] <= now - WINDOW_SECONDS:
+                    samples.popleft()
+                start, previous_total = samples[0]
+                elapsed = now - start
+                sample = {
+                    "bytes_per_second": (total - previous_total) / elapsed if elapsed > 0 else 0.0,
+                    "updated_at": updated_at,
+                }
+                try:
+                    self.redis.set(self.key, json.dumps(sample), ex=TTL_SECONDS)
+                except Exception:
+                    pass  # Optional telemetry cannot fail a download.
+                stop.wait(PUBLISH_INTERVAL_SECONDS)
+        finally:
+            # Delete after any pending SET on this phase's publisher. On Redis
+            # failure, the previous sample expires within its short TTL.
+            try:
+                self.redis.delete(self.key)
+            except Exception:
+                pass
 
 
 def read_download_speeds(redis_client, job_ids, *, now=None):
-    """Return MB/s (binary convention), decaying idle transfers to zero."""
+    """Return fresh MB/s (binary convention) samples for active transfers."""
     ids = list(dict.fromkeys(str(value) for value in job_ids))
     if not ids:
         return {}
@@ -106,7 +133,7 @@ def read_download_speeds(redis_client, job_ids, *, now=None):
             sample = json.loads(raw)
             rate, at = float(sample['bytes_per_second']), float(sample['updated_at'])
             if math.isfinite(rate) and math.isfinite(at) and rate >= 0 and -1 <= now - at <= TTL_SECONDS:
-                result[job_id] = round(rate / (1024 * 1024), 2) if now - at <= WINDOW_SECONDS else 0.0
+                result[job_id] = round(rate / (1024 * 1024), 2)
         except (TypeError, ValueError, KeyError, OverflowError):
             continue
     return result

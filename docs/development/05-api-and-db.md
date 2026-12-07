@@ -237,7 +237,9 @@ GET /api/jobs?limit=50&status=downloading
 
 List 與 detail 回傳可空的 `speed`（MB/s，與既有 UI 相同的 binary 換算）、`download_bytes`、`download_seconds`。只在 NAS-direct `downloading` 顯示即時速率；完成後用 bytes/time 算平均，`file_size` 仍是實際輸出大小，不估算未知 manifest 總量。
 
-Meter 在 lock 內累加與建立 sample，Redis SET 在 lock 外執行，每秒最多發布一次。開始時發布 0，sample 最多保留 2 小時（對齊 zombie 清理窗口），API 在 3 秒無更新後顯示 0，因此慢速／停滯不會每 6 秒消失。缺少、格式錯誤或 Redis 故障仍回 null；Redis timeout 使用 `REDIS_SOCKET_TIMEOUT_SECONDS`，API 透過 thread offload 讀取，避免阻塞 event loop。統計失敗不影響下載。
+下載執行緒只累加 bytes。每個下載階段由背景執行緒每秒取樣一次，以 15 秒的移動窗口計算速度，避免慢速串流在區塊之間反覆跳到 0。若長時間未收到資料，窗口內的速率會降到 0。階段結束或失敗時會移除 Redis sample，因此組裝、探測及軌道交接時不再顯示即時速度。發布者異常中止時，sample 最多保留 6 秒。
+
+API 透過 thread offload 讀取速度，缺少、格式錯誤或 Redis 故障時回 null。記錄速度專用的 Redis 連線與讀取逾時最多 0.25 秒（也尊重更小的 `REDIS_SOCKET_TIMEOUT_SECONDS`），且不重試。
 
 `limit` 預設 50，sidepanel 通常傳 20。`status` 是 optional filter。
 

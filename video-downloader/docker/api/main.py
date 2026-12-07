@@ -33,7 +33,7 @@ from browser_jobs import (
     enforce_plan_url_safety as _browser_enforce_plan_url_safety,
     staged_segment_seq_from_name as _browser_staged_segment_seq_from_name,
 )
-from shared.download_speed import read_download_speeds
+from shared.download_speed import create_speed_redis_client, read_download_speeds
 from shared.security import is_ip_public as _shared_is_ip_public
 from shared.security import resolve_host_ips as _shared_resolve_host_ips
 
@@ -231,10 +231,8 @@ redis_client = redis.from_url(
     socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
 )
 
-# Optional telemetry reads run outside the API event loop.
-speed_redis_client = redis.from_url(
-    REDIS_URL, decode_responses=True, socket_connect_timeout=REDIS_SOCKET_TIMEOUT_SECONDS, socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
-)
+# Optional telemetry reads run outside the API event loop with a short timeout.
+speed_redis_client = create_speed_redis_client(REDIS_URL, REDIS_SOCKET_TIMEOUT_SECONDS)
 
 # Security helpers
 def _get_client_ip(request: Request) -> str:

@@ -184,11 +184,15 @@ def test_worker_classifies_invalid_aes_key_as_nonretryable_media(monkeypatch):
         },
     )
 
+    reported_bytes = []
+    monkeypatch.setattr(worker_mod.DownloadSpeedMeter, 'add', lambda _meter, count: reported_bytes.append(count))
+
     class _RejectingDownloader:
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, *, byte_callback, **_kwargs):
+            self.byte_callback = byte_callback
 
         def download_all(self, _progress_callback):
+            self.byte_callback(188)  # One media chunk before a later segment's key is rejected.
             raise downloader_mod.NonRetryableKeyResourceError(
                 "Unexpected AES-128 key length: 17 bytes"
             )
@@ -207,6 +211,7 @@ def test_worker_classifies_invalid_aes_key_as_nonretryable_media(monkeypatch):
         {"url": "https://media.example/index.m3u8", "headers": {}},
     )
 
+    assert reported_bytes == [188]
     worker._handle_job_failure.assert_called_once()
     error = worker._handle_job_failure.call_args[0][2]
     assert isinstance(error, worker_mod.NonRetryableMediaResourceError)

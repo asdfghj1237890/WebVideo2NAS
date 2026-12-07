@@ -2649,6 +2649,8 @@ def test_worker_mpd_segments_never_send_captured_referer_to_the_cdn(
     # Nothing after the downloads matters here; never touch /downloads.
     monkeypatch.setattr(worker_mod, "resolve_output_dir", stop_before_output)
     worker.is_job_cancelled = lambda _job_id: False
+    summaries = []
+    worker._save_download_summary = lambda _job_id, meter: summaries.append(meter.summary())
     ssl_mod.create_impersonated_session().get.side_effect = get
     worker._process_mpd_download("job-dash-boundary", {
         "url": job_url,
@@ -2660,6 +2662,9 @@ def test_worker_mpd_segments_never_send_captured_referer_to_the_cdn(
 
     error = worker._handle_job_failure.call_args[0][2]
     assert "both tracks downloaded" in str(error)
+    assert len(summaries) == 1
+    assert summaries[0]['download_bytes'] == 4 * len(body)
+    assert summaries[0]['download_seconds'] > 0
     assert [url for url, _headers in calls] == [
         job_url, manifest_url,
         "https://source.example/v0.m4s", f"{cdn}/v/v0.m4s", f"{cdn}/v/v1.m4s",
