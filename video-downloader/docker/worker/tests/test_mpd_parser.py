@@ -2583,6 +2583,8 @@ def test_worker_mpd_segments_never_send_captured_referer_to_the_cdn(
     """Both DASH SegmentDownloaders (video, then audio), wired by the real
     worker: the manifest moved to a CDN, and each track has one segment that
     redirects there and one that starts there."""
+    import functools
+    import itertools
     import tempfile
 
     worker = _make_mpd_worker_with_stubs(monkeypatch, ssrf_guard_enabled=False)
@@ -2649,6 +2651,13 @@ def test_worker_mpd_segments_never_send_captured_referer_to_the_cdn(
     # Nothing after the downloads matters here; never touch /downloads.
     monkeypatch.setattr(worker_mod, "resolve_output_dir", stop_before_output)
     worker.is_job_cancelled = lambda _job_id: False
+    # On Windows before Python 3.13, time.monotonic() ticks every 15.6 ms, so
+    # these mocked phases can measure 0 s and summary() would return None.
+    # A clock that advances on every read keeps the timing assertion exact.
+    ticks = itertools.count()
+    monkeypatch.setattr(worker_mod, "DownloadSpeedMeter", functools.partial(
+        worker_mod.DownloadSpeedMeter, clock=lambda: float(next(ticks)),
+    ))
     summaries = []
     worker._save_download_summary = lambda _job_id, meter: summaries.append(meter.summary())
     ssl_mod.create_impersonated_session().get.side_effect = get
