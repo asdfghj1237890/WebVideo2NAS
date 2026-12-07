@@ -87,10 +87,16 @@ describe('background.js pure helpers', () => {
     const manifest = 'https://cdn.example/playlist/media.m3u8';
     // The request arrives before inject.js finishes parsing the response.
     onRequest({ tabId: 7, url: segment, type: 'xmlhttprequest' });
+    let offerAnswer;
     for (const listener of chrome.runtime.__onMessageListeners) listener({
       action: 'manifestDetected', url: manifest, format: 'm3u8', pageUrl: 'https://page.example/watch',
+      bodyOffered: true,
+    }, { tab: { id: 7 }, frameId: 0 }, (answer) => { offerAnswer = answer; });
+    expect(typeof offerAnswer.bodyTicket).toBe('string');
+    for (const listener of chrome.runtime.__onMessageListeners) listener({
+      action: 'manifestBody', url: manifest, ticket: offerAnswer.bodyTicket,
       manifestText: `#EXTM3U\n#EXTINF:4,\n${segment}\n`,
-    }, { tab: { id: 7 } }, () => {});
+    }, { tab: { id: 7 }, frameId: 0 }, () => {});
     const rows = ctx.__eval('currentTabUrls[7]');
     expect(rows).toHaveLength(2);
     expect(rows.find(r => r.url === manifest).playbackObserved).toBe(true);
@@ -99,6 +105,39 @@ describe('background.js pure helpers', () => {
     expect(ctx.__eval('currentTabUrls[7].length')).toBe(2);
     onNavigation({ tabId: 7, frameId: 0 });
     expect(ctx.__eval(`hlsPlaybackTracker.evidence(7, '${manifest}')`)).toBe(0);
+  });
+  it('parses a page body only with an unused ticket issued to the same frame and URL', () => {
+    const chrome = makeChromeStub(); let onRequest;
+    chrome.webRequest.onBeforeRequest.addListener = fn => { onRequest = fn; };
+    const ctx = loadScriptIntoContext('background.js', { chrome, fetch: async () => ({ ok: true, json: async () => ({}) }) });
+    const segment = 'https://media.example/part.mp4';
+    const manifest = 'https://cdn.example/media.m3u8';
+    const send = (message, frameId = 0) => {
+      let answer;
+      for (const listener of chrome.runtime.__onMessageListeners) listener(message, { tab: { id: 9 }, frameId }, (a) => { answer = a; });
+      return answer;
+    };
+    const offer = () => send({ action: 'manifestDetected', url: manifest, format: 'm3u8', bodyOffered: true }).bodyTicket;
+    const body = (ticket, frameId = 0, url = manifest) => send({
+      action: 'manifestBody', url, ticket, manifestText: `#EXTM3U\n#EXTINF:4,\n${segment}\n`,
+    }, frameId);
+    const evidence = () => ctx.__eval(`hlsPlaybackTracker.evidence(9, '${manifest}')`);
+    onRequest({ tabId: 9, url: segment, type: 'xmlhttprequest' });
+    body(undefined);
+    body('not-a-ticket');
+    const ticket = offer();
+    body(ticket, 3);
+    body(ticket, 0, 'https://cdn.example/other.m3u8');
+    expect(evidence()).toBe(0);
+    body(ticket);
+    expect(evidence()).toBeGreaterThan(0);
+    ctx.__eval('hlsPlaybackTracker.clearTab(9)');
+    onRequest({ tabId: 9, url: segment, type: 'xmlhttprequest' });
+    body(ticket);
+    expect(evidence()).toBe(0);
+    // The burst was 8 tokens and one is spent: seven more offers get tickets.
+    const tickets = Array.from({ length: 9 }, offer);
+    expect(tickets.filter((t) => typeof t === 'string')).toHaveLength(7);
   });
   it('isCandidateVideoUrl accepts m3u8/mpd/mp4/mov and rejects obvious non-video', () => {
     const ctx = loadScriptIntoContext('background.js', {

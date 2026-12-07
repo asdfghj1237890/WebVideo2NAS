@@ -271,17 +271,36 @@
       if (data.manifestText.length <= 2*1024*1024
           && new TextEncoder().encode(data.manifestText).byteLength <= 2*1024*1024) body = data.manifestText;
     }
+    const requestedUrl = typeof data.requestedUrl === 'string' && data.requestedUrl.length <= 8192
+      ? data.requestedUrl : undefined;
+    // Offer the body first; the background answers with a ticket only while
+    // this tab's body budget allows, and without one the body is never sent.
+    const onOfferAnswered = body === undefined ? undefined : (response) => {
+      void chrome.runtime.lastError;
+      if (!response || typeof response.bodyTicket !== 'string') return;
+      try {
+        chrome.runtime.sendMessage({
+          action: 'manifestBody',
+          url: data.url,
+          ticket: response.bodyTicket,
+          manifestText: body,
+          requestedUrl,
+        }, () => { void chrome.runtime.lastError; });
+      } catch (e) {
+        // Extension context may be invalid
+      }
+    };
     try {
-      chrome.runtime.sendMessage({
+      const offer = {
         action: 'manifestDetected',
         url: data.url,
         format,
-        manifestText: body,
-        requestedUrl: typeof data.requestedUrl === 'string' && data.requestedUrl.length <= 8192
-          ? data.requestedUrl : undefined,
+        bodyOffered: body !== undefined,
         pageUrl: window.location.href,
         timestamp: Date.now()
-      });
+      };
+      if (onOfferAnswered) chrome.runtime.sendMessage(offer, onOfferAnswered);
+      else chrome.runtime.sendMessage(offer);
     } catch (e) {
       // Extension context may be invalid
     }

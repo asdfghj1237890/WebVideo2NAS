@@ -114,7 +114,7 @@ let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 2. **接 inject.js 的媒體訊息**（透過 `window.postMessage` 跨 world 傳遞）：`WV2NAS_MANIFEST_DETECTED` forward 成 `manifestDetected`；`WV2NAS_DIRECT_DASH_DETECTED` forward 成 `directDashDetected`
 3. **偵測 user 點影片（`videoStartedPlaying`）** — 跟單純 webRequest 偵測不同，這是「user 真的看了哪個」的訊號，sidepanel 用來標 "Now Playing"
 
-每個 frame 每秒最多轉送 4 份 HLS body，UTF-8 大小最多 2 MiB；超額仍傳 URL。Background 另以每分頁額度限制分析：一次最多 8 份，之後每秒 2 份，所有 frame 共用，導覽不會重置；超額只略過分析，URL 偵測照常。分析最多 10,000 個引用，解析後的 URL 展開與行數也有上限；已存的引用不會因為新的 body 重新解析。
+每個 frame 每秒最多提供 4 份 HLS body，UTF-8 大小最多 2 MiB；超額仍傳 URL。Content script 先只送 URL 並表示有 body，background 依每分頁額度（一次最多 8 份，之後每秒 2 份，所有 frame 共用，導覽不會重置）回一張一次性號碼牌，限同一 frame、同一 URL、10 秒內使用；拿到號碼牌才送 body，所以超額的 body 不會傳進 service worker，URL 偵測照常。分析最多 10,000 個引用，解析後的 URL 展開、URL 解析次數與字元數、行數也有上限；直播清單超過時從尾端取最新的一段，並保留前段宣告的初始化區段。已存的引用不會因為新的 body 重新解析。
 
 ### 2.4 inject.js — fetch/XHR interceptor in MAIN world
 

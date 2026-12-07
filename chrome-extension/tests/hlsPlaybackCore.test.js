@@ -339,6 +339,72 @@ describe('tracker budgets', () => {
     expect(tracker.observeRequest(1, new URL(`s${helper.MAX_REFS - 1}.ts`, child).href)).toBe(true);
   });
 
+  it('keeps a live URL that is listed again in the newest window', () => {
+    const helper = core();
+    // slate.ts is listed early, again while the first listing is still kept,
+    // and the first listing then slides out of the window.
+    const lines = ['#EXTM3U'];
+    const segment = (name) => lines.push('#EXTINF:2,', name);
+    for (let i = 0; i < 100; i++) segment(`s${i}.ts`);
+    segment('slate.ts');
+    for (let i = 100; i < 9000; i++) segment(`s${i}.ts`);
+    segment('slate.ts');
+    for (let i = 9000; i < helper.MAX_REFS + 600; i++) segment(`s${i}.ts`);
+    const parsed = helper.parse(child, lines.join('\n'));
+    const ref = (name) => new URL(name, child).href;
+    expect(parsed.media.has(ref('s200.ts'))).toBe(false);
+    expect(parsed.media.has(ref('slate.ts'))).toBe(true);
+    expect(parsed.media.size).toBe(helper.MAX_REFS);
+    // Stored in order of newest listing: slate sits between s8999 and s9000.
+    const kept = [...parsed.media];
+    expect(kept[kept.indexOf(ref('slate.ts')) + 1]).toBe(ref('s9000.ts'));
+  });
+
+  it('keeps the live edge of a playlist longer than the line budget, with init sections from its top', () => {
+    const helper = core(), tracker = helper.createTracker();
+    const lines = ['#EXTM3U', '#EXT-X-MAP:URI="shared.mp4",BYTERANGE="100@0"'];
+    for (let i = 0; i < 15000; i++) lines.push('#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z', '#EXTINF:2,', `s${i}.ts`);
+    lines.push('#EXTINF:2,', '#EXT-X-BYTERANGE:100@100', 'shared.mp4');
+    tracker.observeManifest(1, child, lines.join('\n'));
+    const ref = (name) => new URL(name, child).href;
+    expect(tracker.observeRequest(1, ref('s14999.ts'))).toBe(true);
+    expect(tracker.observeRequest(1, ref('shared.mp4'))).toBe(false);
+  });
+
+  it('bounds the tail scan on bodies made of MAP tags or line breaks', () => {
+    const ctx = loadScriptIntoContext('hlsPlaybackCore.js');
+    ctx.bodies = {
+      maps: '#EXTM3U\n' + '#EXT-X-MAP:\n'.repeat(174000),
+      breaks: '#EXTM3U' + '\n'.repeat(2000000),
+    };
+    for (const name of ['maps', 'breaks']) {
+      expect(vm.runInContext(`WV2NHlsPlayback.parse('${child}', bodies.${name}).media.size`, ctx, { timeout: 1500 })).toBe(0);
+    }
+  });
+
+  it('counts whitespace-only lines the same way when keeping a live edge', () => {
+    const helper = core();
+    const lines = ['#EXTM3U'];
+    for (let i = 0; i < 15000; i++) lines.push('#EXTINF:2,', ' \t', `s${i}.ts`);
+    const parsed = helper.parse(child, lines.join('\n'));
+    expect(parsed.media.has(new URL('s14999.ts', child).href)).toBe(true);
+  });
+
+  it('issues single-use, expiring body tickets from the same per-tab budget', () => {
+    let now = 1000;
+    const helper = core(), tracker = helper.createTracker({ now: () => now });
+    const ids = Array.from({ length: helper.BODY_BURST + 1 }, () => tracker.reserveBody(1, 'frame0'));
+    expect(ids.filter(Boolean)).toHaveLength(helper.BODY_BURST);
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(false);
+    expect(tracker.observeManifest(1, child, mediaText, undefined, { id: ids[0], owner: 'frame1' })).toBe(false);
+    expect(tracker.observeManifest(1, child, mediaText, undefined, { id: ids[0], owner: 'frame0' })).toBe(true);
+    expect(tracker.observeManifest(1, child, mediaText, undefined, { id: ids[0], owner: 'frame0' })).toBe(false);
+    expect(tracker.observeManifest(2, child, mediaText, undefined, { id: ids[1], owner: 'frame0' })).toBe(false);
+    now += 10001;
+    expect(tracker.observeManifest(1, child, mediaText, undefined, { id: ids[1], owner: 'frame0' })).toBe(false);
+    expect(tracker.reserveBody(-1, 'frame0')).toBeNull();
+  });
+
   it('does not refill the body budget twice when the clock steps back', () => {
     let now = 10000;
     const helper = core(), tracker = helper.createTracker({ now: () => now });

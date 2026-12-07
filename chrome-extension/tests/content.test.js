@@ -22,15 +22,38 @@ function loadContent(sendMessage) {
 }
 
 describe('content.js MAIN-world detection bridge', () => {
-  it('forwards bounded observed HLS content and the original request URL', () => {
-    const sendMessage = vi.fn(); loadContent(sendMessage);
+  it('offers bounded HLS content and sends it, with the original request URL, only with a ticket', () => {
+    const sendMessage = vi.fn((message, callback) => {
+      if (message.action === 'manifestDetected' && callback) callback({ success: true, bodyTicket: '7' });
+    });
+    loadContent(sendMessage);
     window.dispatchEvent(new MessageEvent('message', { source: window, data: {
       type: 'WV2NAS_MANIFEST_DETECTED', url: 'https://cdn.example/media.m3u8', format: 'm3u8',
       manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
     } }));
-    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
-      action: 'manifestDetected', manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
-    }));
+    const [offer, body] = sendMessage.mock.calls.map(([message]) => message);
+    expect(offer).toMatchObject({ action: 'manifestDetected', url: 'https://cdn.example/media.m3u8', bodyOffered: true });
+    expect(offer.manifestText).toBeUndefined();
+    expect(body).toEqual({
+      action: 'manifestBody', url: 'https://cdn.example/media.m3u8', ticket: '7',
+      manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n', requestedUrl: 'https://redirect.example/list',
+    });
+  });
+
+  it('never sends a body that the background did not ask for', () => {
+    const sendMessage = vi.fn((message, callback) => {
+      if (callback) callback({ success: true, bodyTicket: null });
+    });
+    loadContent(sendMessage);
+    window.dispatchEvent(new MessageEvent('message', { source: window, data: {
+      type: 'WV2NAS_MANIFEST_DETECTED', url: 'https://cdn.example/media.m3u8', format: 'm3u8',
+      manifestText: '#EXTM3U\n#EXTINF:4,\npart.mp4\n',
+    } }));
+    const sent = sendMessage.mock.calls.map(([message]) => message);
+    // Earlier tests left their content.js listeners on this window too.
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.every((m) => m.action === 'manifestDetected')).toBe(true);
+    expect(JSON.stringify(sent)).not.toContain('part.mp4');
   });
   beforeEach(() => {
     document.body.innerHTML = '';
@@ -115,11 +138,11 @@ it('limits advisory bodies per frame without dropping URL detections', () => {
   function emit(url,text) {win.dispatchEvent(new win.MessageEvent('message',{source:win,data:{type:'WV2NAS_MANIFEST_DETECTED',url,format:'M3U8',manifestText:text}}));}
   for(let i=0;i<6;i++) emit('https://cdn.example/'+i,'#EXTM3U\n');
   let messages=send.mock.calls.map(([m])=>m).filter(m=>m.action==='manifestDetected');
-  expect(messages).toHaveLength(6); expect(messages.filter(m=>m.manifestText)).toHaveLength(4);
-  expect(messages.every(m=>m.format==='m3u8')).toBe(true);
+  expect(messages).toHaveLength(6); expect(messages.filter(m=>m.bodyOffered)).toHaveLength(4);
+  expect(messages.every(m=>m.format==='m3u8' && m.manifestText===undefined)).toBe(true);
   now+=1000; emit('https://cdn.example/later','#EXTM3U\n');
-  expect(send.mock.calls.at(-1)[0].manifestText).toBe('#EXTM3U\n');
+  expect(send.mock.calls.at(-1)[0].bodyOffered).toBe(true);
   now+=1000; emit('https://cdn.example/large','漢'.repeat(800000));
-  expect(send.mock.calls.at(-1)[0].manifestText).toBeUndefined();
+  expect(send.mock.calls.at(-1)[0].bodyOffered).toBe(false);
   dom.window.close();
 });

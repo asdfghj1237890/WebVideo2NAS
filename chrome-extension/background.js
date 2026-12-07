@@ -23,6 +23,10 @@ let currentTabUrlKeys = {};
 const hlsPlaybackTracker = _wv2nasGlobalRoot.WV2NHlsPlayback.createTracker();
 
 const hlsRowsByTab = new Map();
+// A body ticket belongs to the frame that offered the body, for that URL.
+function hlsBodyOwner(sender, url) {
+  return `${sender.frameId ?? 0}\n${url}`;
+}
 function hlsRowKey(raw) {
   try { const url = new URL(raw); url.hash = ''; return url.href; }
   catch (_) { return raw; }
@@ -2672,6 +2676,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     const tabId = sender.tab?.id;
     const url = request.url;
     const format = String(request.format || '').toLowerCase();
+    let bodyTicket = null;
     if (url && format) {
       console.log('Manifest detected by content interception:', url, '->', format);
       const details = {
@@ -2684,10 +2689,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         method: 'GET'
       };
       registerDetectedUrl(details, { detectedFormat: format });
-      if (format === 'm3u8' && typeof request.manifestText === 'string') {
-        hlsPlaybackTracker.observeManifest(tabId, url, request.manifestText, request.requestedUrl);
-        applyObservedHlsPlayback(tabId);
+      // The playlist body comes in a second message, and only with a ticket
+      // from this tab's body budget, so bodies over the budget are never sent.
+      if (format === 'm3u8' && request.bodyOffered === true && typeof url === 'string') {
+        bodyTicket = hlsPlaybackTracker.reserveBody(tabId, hlsBodyOwner(sender, url));
       }
+    }
+    sendResponse({ success: true, bodyTicket });
+    return;
+  }
+
+  if (request.action === 'manifestBody') {
+    const tabId = sender.tab?.id;
+    const url = request.url;
+    if (
+      typeof url === 'string'
+      && typeof request.ticket === 'string'
+      && typeof request.manifestText === 'string'
+      && hlsPlaybackTracker.observeManifest(
+        tabId, url, request.manifestText, request.requestedUrl,
+        { id: request.ticket, owner: hlsBodyOwner(sender, url) },
+      )
+    ) {
+      applyObservedHlsPlayback(tabId);
     }
     sendResponse({ success: true });
     return;
