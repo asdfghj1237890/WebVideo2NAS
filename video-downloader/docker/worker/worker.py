@@ -3112,7 +3112,7 @@ class DownloadWorker:
                 # Retry: put back in queue
                 logger.info(f"Retrying job {job_id} (attempt {retry_count})")
                 retry_update = self.db.execute(text("""
-                    UPDATE jobs SET retry_count = :retry_count, status = 'pending'
+                    UPDATE jobs SET retry_count = :retry_count, status = 'pending', cleared_at = NULL
                     WHERE id = :job_id AND status != 'cancelled'
                 """), {"retry_count": retry_count, "job_id": job_id})
                 self.db.commit()

@@ -11,7 +11,7 @@
 | `/` | GET | 無 | — | 名片 page(name + version) |
 | `/api/health` | GET | ✅ Bearer | write | DB + Redis 連線 check |
 | `/api/download` | POST | ✅ Bearer | write | 建立 download job(NAS-direct path) |
-| `/api/history/clear` | POST | ✅ Bearer | write | 隱藏指定的已結束記錄；回傳 `{ "cleared": N }` |
+| `/api/history/clear` | POST | ✅ Bearer | write | 依快照隱藏已結束歷史；回傳 `{ "cleared": N }` |
 | `/api/jobs` | GET | ✅ Bearer | read (×6) | 列 jobs(可選 status filter) |
 | `/api/jobs/{id}` | GET | ✅ Bearer | read (×6) | 單 job 詳情 |
 | `/api/jobs/{id}` | DELETE | ✅ Bearer | write | 取消 job |
@@ -239,11 +239,11 @@ GET /api/jobs?limit=50&status=downloading
 
 回傳含 `actual_duration` / `suspect_reason` / `source_page` — sidepanel render 「重抓」按鈕跟警告 chip 用。
 
-### 5.1 清除已顯示的歷史
+### 5.1 清除已結束的歷史
 
-`POST /api/history/clear` 使用 Bearer auth 與 write rate limit，必須帶 `{ "job_ids": ["uuid", ...] }`（最多 1,000 個）。側欄在確認前先保存目前顯示的 completed/failed/cancelled ID；確認視窗開啟後才結束的下載不會被隱藏。確認內容說明 NAS、範圍與錯誤／重新擷取連結的隱藏效果，影片與進行中的下載保留。
+`POST /api/history/clear` 使用 Bearer auth 與 write rate limit。側欄從所選 NAS 的完整任務快照（`X-WV2N-Active-Jobs: complete`）取最新 `created_at` 作為 `created_through`，並在確認前保存 `unfinished_job_ids` 和 `failed_job_ids`（各最多 1,000 個 UUID）。一次清除涵蓋截止時間前的已結束記錄，包括畫面以外的舊歷史。快照中仍在進行的下載，以及當時顯示失敗但之後狀態改變的任務，都會保留。確認內容說明 NAS、範圍與錯誤／重新擷取連結的隱藏效果，影片也會保留。
 
-API 只更新指定終態列的 `cleared_at`，回傳 `{ "cleared": N }` 並記錄成功筆數。`GET /api/jobs` 在 limit 前排除已清除的終態列；單筆查詢、合作式取消、metadata FK 與延後 staging sweep 仍能看到原列。worker 的狀態實際改變時會重設 marker，包含 reaper 判定失敗後原 worker 才完成的情形；相同狀態的重複更新不會重現歷史。欄位僅由 API／worker 的 `_ensure_schema()` 冪等新增，實體 pruning 仍由 `db_cleanup` 負責。
+API 只更新符合條件的終態列的 `cleared_at`，回傳 `{ "cleared": N }` 並記錄成功筆數。`GET /api/jobs` 在 limit 前排除已清除的終態列；單筆查詢、合作式取消、metadata FK 與延後 staging sweep 仍能看到原列。正常 worker 狀態更新、重新排隊及成功取消都會重設 marker，涵蓋 reaper 判定失敗後恢復的任務；相同狀態的重複更新不會重現歷史。欄位僅由 API／worker 的 `_ensure_schema()` 冪等新增，實體 pruning 仍由 `db_cleanup` 負責。
 
 側欄會使較舊 poll 失效再重新讀取，並避免跨 profile 刷新；404 舊版 API 與網路失敗有各語系訊息。`api/tests/test_clear_history.py` 使用 `WV2N_TEST_POSTGRES_URL` 在真實 PostgreSQL 的獨立 schema 測試確認競態、取消、延後清理、重試與 migration；不會退回 production `DATABASE_URL`。
 

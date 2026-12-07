@@ -2245,6 +2245,23 @@ function jobTargetOf(job) {
 
 let historyClearInFlight = false;
 
+function buildHistoryClearSnapshot(apiJobs) {
+  const snapshot = { created_through: '', unfinished_job_ids: [], failed_job_ids: [] };
+  for (const job of apiJobs) {
+    // The API emits naive UTC ISO timestamps. Preserve microseconds when
+    // finding and returning the newest created_at, without converting to Date.
+    if (typeof job.created_at === 'string' && job.created_at > snapshot.created_through) {
+      snapshot.created_through = job.created_at;
+    }
+    if (!['completed', 'failed', 'cancelled'].includes(job.status)) {
+      snapshot.unfinished_job_ids.push(String(job.id));
+    } else if (job.status === 'failed') {
+      snapshot.failed_job_ids.push(String(job.id));
+    }
+  }
+  return snapshot;
+}
+
 async function clearDownloadHistory() {
   if (historyClearInFlight) return;
   const target = currentNasTarget();
@@ -2252,10 +2269,14 @@ async function clearDownloadHistory() {
     showToast(t('toast.nasNotConfigured'));
     return;
   }
-  // Snapshot before confirm: polling pauses while the dialog is open.
-  const jobIds = jobs.filter(job => jobTargetOf(job)?.id === target.id
-    && ['completed', 'failed', 'cancelled'].includes(job.status)).map(job => String(job.id));
-  if (!jobIds.length) { showToast(t('history.empty')); return; }
+  if (recentJobsState.targetId !== target.id || recentJobsState.lastSuccessAt == null) {
+    showToast(t('jobs.unavailable.short'));
+    return;
+  }
+  // Bind confirmation to the last complete snapshot for this NAS.
+  const snapshot = recentJobsState.clearSnapshot;
+  if (!snapshot) { showToast(t('history.unsupported')); return; }
+  if (!snapshot.created_through) { showToast(t('history.empty')); return; }
   const button = document.getElementById('clearHistoryBtn');
   historyClearInFlight = true;
   if (button) button.disabled = true;
@@ -2265,7 +2286,7 @@ async function clearDownloadHistory() {
     const { response, data } = await fetchJsonWithTimeout(
       `${target.endpoint}/api/history/clear`,
       { method: 'POST', headers: { 'Authorization': `Bearer ${target.apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_ids: jobIds }) },
+        body: JSON.stringify(snapshot) },
       NAS_JOBS_TIMEOUT_MS,
     ).catch(() => { throw new Error(t('history.networkError')); });
     if (!response.ok) {
@@ -2411,7 +2432,12 @@ async function loadRecentJobs() {
         }
       }
       jobs = mergedJobs;
-      recentJobsState = { targetId: target.id, lastSuccessAt: Date.now(), error: null };
+      recentJobsState = {
+        targetId: target.id, lastSuccessAt: Date.now(), error: null,
+        // Use NAS rows directly. Retained rows from other profiles and
+        // offscreen progress can differ from this NAS's actual job states.
+        clearSnapshot: completeActiveSnapshot ? buildHistoryClearSnapshot(apiJobs) : null,
+      };
       renderJobs();
       // This authenticated response is newer connectivity evidence than an
       // outstanding health check (including its pending settings read).

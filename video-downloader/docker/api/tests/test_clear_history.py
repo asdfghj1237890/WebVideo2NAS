@@ -6,7 +6,6 @@ production migrations. It never uses the default/production DATABASE_URL.
 import asyncio
 import importlib
 import os
-import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,12 +55,13 @@ def history_api(monkeypatch, tmp_path):
         worker = importlib.reload(worker)
         monkeypatch.setattr(worker, 'engine', engine)
         monkeypatch.setattr(worker, 'SessionLocal', Session)
-        def add(status, *, mode='nas-direct', age=0):
+        def add(status, *, mode='nas-direct', age=0, created_at=None):
             job_id = str(uuid.uuid4())
             staging = tmp_path / '.staging' / job_id
             with engine.begin() as conn:
-                conn.execute(text('INSERT INTO jobs (id,url,title,status,completed_at,error_message) VALUES (:id,:url,:id,:status,:at,:error)'),
+                conn.execute(text('INSERT INTO jobs (id,url,title,status,created_at,completed_at,error_message) VALUES (:id,:url,:id,:status,:created,:at,:error)'),
                              {'id': job_id, 'url': 'https://example.com/video.mp4', 'status': status,
+                              'created': created_at or datetime.now(UTC).replace(tzinfo=None),
                               'at': datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=age) if status in ('completed','failed','cancelled') else None,
                               'error': 'kept error detail'})
                 conn.execute(text('INSERT INTO job_metadata (job_id,mode,source_page,staging_dir) VALUES (:id,:mode,:source,:staging)'),
@@ -85,35 +85,49 @@ def run(h, operation):
     asyncio.run(check())
 
 
-async def clear(client, ids=None):
-    if ids is None:
-        ids = [j['id'] for j in (await client.get('/api/jobs')).json()
-               if j['status'] in ('completed','failed','cancelled')]
-    return await client.post('/api/history/clear', json={'job_ids': ids})
+async def snapshot(client):
+    response = await client.get('/api/jobs?limit=20&include_active=true')
+    assert response.headers['X-WV2N-Active-Jobs'] == 'complete'
+    jobs = response.json()
+    return {
+        'created_through': max(job['created_at'] for job in jobs),
+        'unfinished_job_ids': [job['id'] for job in jobs if job['status'] not in ('completed', 'failed', 'cancelled')],
+        'failed_job_ids': [job['id'] for job in jobs if job['status'] == 'failed'],
+    }
+
+
+async def clear(client, payload=None):
+    if payload is None:
+        payload = await snapshot(client)
+    return await client.post('/api/history/clear', json=payload)
 
 
 def test_clear_hides_all_terminal_history_and_keeps_real_rows_metadata_and_files(history_api, tmp_path):
     h = history_api
     active = [h.add(s)[0] for s in ['pending','downloading','processing','merging','browser_pending','browser_uploading','browser_finalizing','future-state']]
-    terminal = [h.add(s)[0] for s in ['completed','failed','cancelled']]
+    terminal = [h.add(s)[0] for s in ['completed', 'failed', 'cancelled'] * 9]
     video = tmp_path / 'kept.mp4'; video.write_bytes(b'unchanged')
     with h.engine.begin() as db:
         db.execute(text('UPDATE jobs SET file_path=:path'), {'path': str(video)})
     async def check(client):
+        assert len((await client.get('/api/jobs?limit=20')).json()) == 20
+        payload = await snapshot(client)
+        assert set(payload['unfinished_job_ids']) == set(active)
         for headers in ({'Authorization': ''}, {'Authorization': 'Bearer wrong'}):
-            assert (await client.post('/api/history/clear', headers=headers, json={'job_ids':terminal})).status_code == 401
-        response = await clear(client)
-        assert response.status_code == 200 and response.json() == {'cleared': 3}
-        assert (await clear(client)).json() == {'cleared': 0}
+            assert (await client.post('/api/history/clear', headers=headers, json=payload)).status_code == 401
+        response = await clear(client, payload)
+        assert response.status_code == 200 and response.json() == {'cleared': len(terminal)}
+        assert (await clear(client, payload)).json() == {'cleared': 0}
         for path in ['/api/jobs?limit=50', '/api/jobs?limit=1&status=completed', '/api/jobs?limit=0&include_active=true']:
             rows = (await client.get(path)).json()
             assert not set(terminal) & {j['id'] for j in rows}
         assert {j['id'] for j in (await client.get('/api/jobs?limit=1&include_active=true')).json()} == set(active)
         assert (await client.get('/api/jobs/' + terminal[0])).status_code == 200
         with h.engine.connect() as db:
-            assert db.execute(text('SELECT count(*) FROM jobs')).scalar() == 11
-            assert db.execute(text('SELECT count(*) FROM job_metadata')).scalar() == 11
-            assert db.execute(text('SELECT count(*) FROM jobs WHERE cleared_at IS NOT NULL')).scalar() == 3
+            assert db.execute(text('SELECT count(*) FROM jobs')).scalar() == len(active) + len(terminal)
+            assert db.execute(text('SELECT count(*) FROM job_metadata')).scalar() == len(active) + len(terminal)
+            assert db.execute(text('SELECT count(*) FROM jobs WHERE cleared_at IS NOT NULL')).scalar() == len(terminal)
+            assert db.execute(text('SELECT count(*) FROM jobs WHERE cleared_at IS NOT NULL AND id = ANY(CAST(:ids AS uuid[]))'), {'ids': active}).scalar() == 0
         assert video.read_bytes() == b'unchanged'
     run(h, check)
 
@@ -174,22 +188,79 @@ def test_api_and_worker_migrate_the_legacy_schema_idempotently(history_api):
             assert row.is_nullable == 'YES' and row.data_type == 'timestamp without time zone'
 
 
-def test_clear_snapshot_keeps_unseen_failures_and_late_status_changes(history_api, caplog):
+def test_clear_snapshot_keeps_new_jobs_and_unseen_outcomes(history_api, caplog):
     h = history_api
-    old, _ = h.add('failed')
-    unseen, _ = h.add('failed')
+    cutoff = datetime(2026, 11, 1, 12, 0, 0, 123456)
+    old, _ = h.add('failed', created_at=cutoff)
+    recovered, _ = h.add('failed', created_at=cutoff - timedelta(minutes=1))
+    unfinished, _ = h.add('downloading', created_at=cutoff - timedelta(minutes=2))
+    active, _ = h.add('pending', created_at=cutoff - timedelta(minutes=3))
+
     async def check(client):
-        with caplog.at_level('INFO'):
-            assert (await clear(client, [old])).json() == {'cleared':1}
-        assert 'Cleared 1 finished history entries' in caplog.text
-        assert unseen in {j['id'] for j in (await client.get('/api/jobs')).json()}
+        payload = await snapshot(client)
+        assert payload['created_through'] == cutoff.isoformat()
+        assert set(payload['unfinished_job_ids']) == {active, unfinished}
+        assert set(payload['failed_job_ids']) == {old, recovered}
+        # A still-active row cannot be cleared even if its exclusion is omitted.
+        payload['unfinished_job_ids'].remove(active)
+        newer, _ = h.add('completed', created_at=cutoff + timedelta(microseconds=1))
         w = h.worker.DownloadWorker.__new__(h.worker.DownloadWorker)
+        with h.Session() as db:
+            w.db = db
+            assert w.update_job_status(unfinished, 'failed') is True
+            assert w.update_job_status(recovered, 'completed') is True
+        with caplog.at_level('INFO'):
+            assert (await clear(client, payload)).json() == {'cleared': 1}
+        assert 'Cleared 1 finished history entries' in caplog.text
+        assert {j['id'] for j in (await client.get('/api/jobs')).json()} == {active, unfinished, recovered, newer}
         with h.Session() as db:
             w.db = db
             assert w.update_job_status(old, 'failed') is True
             assert old not in {j['id'] for j in (await client.get('/api/jobs')).json()}
             assert w.update_job_status(old, 'completed') is True
         assert old in {j['id'] for j in (await client.get('/api/jobs')).json()}
-        assert (await client.post('/api/history/clear',json={})).status_code == 422
-        assert (await clear(client,['not-a-uuid'])).status_code == 422
+    run(h, check)
+
+
+def test_invalid_clear_snapshot_is_rejected(history_api):
+    h = history_api
+    job_id, _ = h.add('completed')
+
+    async def check(client):
+        payload = await snapshot(client)
+        for invalid in (
+            {},
+            {**payload, 'created_through': 'not-a-timestamp'},
+            {**payload, 'unfinished_job_ids': ['not-a-uuid']},
+            {**payload, 'unfinished_job_ids': [str(uuid.uuid4()) for _ in range(1001)]},
+        ):
+            assert (await clear(client, invalid)).status_code == 422
+        assert {j['id'] for j in (await client.get('/api/jobs')).json()} == {job_id}
+    run(h, check)
+
+
+def test_retry_and_cancel_reset_cleared_history_marker(history_api, monkeypatch):
+    h = history_api
+    job_id, _ = h.add('failed')
+    queued = []
+    monkeypatch.setattr(h.worker, 'redis_client', SimpleNamespace(rpush=lambda *args: queued.append(args)))
+
+    async def check(client):
+        assert (await clear(client)).json() == {'cleared': 1}
+        w = h.worker.DownloadWorker.__new__(h.worker.DownloadWorker)
+        with h.Session() as db:
+            w.db = db
+            w._handle_job_failure(job_id, {}, RuntimeError('transient failure'))
+            assert db.execute(text('SELECT cleared_at FROM jobs WHERE id=:id'), {'id': job_id}).scalar_one() is None
+        assert queued == [('download_queue', job_id)]
+        assert (await client.delete('/api/jobs/' + job_id)).status_code == 200
+
+        for status in ('pending', 'downloading'):
+            # Rows left by older code may already carry a marker on retry.
+            stale, _ = h.add(status)
+            with h.engine.begin() as db:
+                db.execute(text('UPDATE jobs SET cleared_at=now() WHERE id=:id'), {'id': stale})
+            assert (await client.delete('/api/jobs/' + stale)).status_code == 200
+            assert stale in {j['id'] for j in (await client.get('/api/jobs?status=cancelled')).json()}
+        assert job_id in {j['id'] for j in (await client.get('/api/jobs?status=cancelled')).json()}
     run(h, check)

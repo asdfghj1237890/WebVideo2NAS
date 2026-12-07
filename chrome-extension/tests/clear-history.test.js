@@ -5,13 +5,26 @@ import { loadScriptIntoContext } from './helpers/load-script.js';
 const settle = async () => {
   for (let i = 0; i < 60; i++) await Promise.resolve();
 };
-const reply = (body, status = 200) => ({
+const reply = (body, status = 200, complete = true) => ({
   ok: status >= 200 && status < 300,
   status,
-  headers: { get: () => null },
-  json: async () => body,
+  headers: { get: name => complete && name === 'X-WV2N-Active-Jobs' ? 'complete' : null },
+  json: async () => structuredClone(body),
 });
-function setup(fetcher, confirm = () => true) {
+const newest = '2026-11-01T12:00:00.123456';
+const initialJobs = [
+  { id: 'done', status: 'completed', created_at: '2026-11-01T12:00:00.123400' },
+  { id: 'queued', status: 'pending', created_at: newest },
+  { id: 'failed', status: 'failed', created_at: '2026-11-01T11:00:00' },
+  { id: 'downloading', status: 'downloading', created_at: '2026-11-01T10:00:00' },
+];
+const expectedSnapshot = {
+  created_through: newest,
+  unfinished_job_ids: ['queued', 'downloading'],
+  failed_job_ids: ['failed'],
+};
+
+async function setup(fetcher, confirm = () => true, firstReply = reply(initialJobs)) {
   const doc = new JSDOM(fs.readFileSync('sidepanel.html', 'utf8')).window.document;
   const calls = [],
     toasts = [],
@@ -58,26 +71,36 @@ function setup(fetcher, confirm = () => true) {
     },
     navigator: { clipboard: {} },
     fetch: async (url, options) => {
+      if (firstReply) {
+        const initial = firstReply;
+        firstReply = null;
+        return initial;
+      }
       calls.push({ url: String(url), options });
       return fetcher(String(url), options);
     },
   });
   ctx.__eval("settings={nasEndpoint:'http://nas-a:52052',apiKey:'key-a'};");
-  ctx.__eval("jobs = ['a','b','c'].map(id => withJobTarget({id,status:'completed'}, currentNasTarget())); jobsTarget = currentNasTarget();");
   ctx.showToast = (m) => toasts.push(m);
   ctx.renderJobs = () => {};
   ctx.refreshOnboardingCoach = () => {};
+  await ctx.loadRecentJobs();
   return { ctx, doc, calls, toasts, confirmations, language };
 }
-it('wires the actual button, confirms the displayed snapshot, binds auth and refreshes', async () => {
-  const h = setup((u) => reply(u.endsWith('/clear') ? { cleared: 3 } : []));
+it('wires the button, confirms older history, and uses only the current NAS snapshot', async () => {
+  const h = await setup((u) => reply(u.endsWith('/clear') ? { cleared: 3 } : []));
+  h.ctx.__eval(`
+    const otherNas = { ...currentNasTarget(), id: 'nas-b' };
+    jobs.push(withJobTarget({id:'other', status:'downloading', created_at:'2026-12-01T00:00:00'}, otherNas));
+    jobs.find(job => job.id === 'downloading').status = 'failed';
+  `);
   h.ctx.setupEventListeners();
   h.doc.getElementById('clearHistoryBtn').click();
   await settle();
-  expect(h.confirmations[0]).toContain('finished entries currently shown');
+  expect(h.confirmations[0]).toContain('all finished history');
   expect(h.confirmations[0]).toContain('http://nas-a:52052');
   expect(h.confirmations[0]).toContain('entries that finish later');
-  expect(JSON.parse(h.calls[0].options.body)).toEqual({job_ids:['a','b','c']});
+  expect(JSON.parse(h.calls[0].options.body)).toEqual(expectedSnapshot);
   expect(h.calls[0].options.method).toBe('POST');
   expect(h.calls[0].options.headers.Authorization).toBe('Bearer key-a');
   expect(h.calls[1].url).toContain('/api/jobs?');
@@ -85,7 +108,7 @@ it('wires the actual button, confirms the displayed snapshot, binds auth and ref
   expect(h.doc.getElementById('clearHistoryBtn').disabled).toBe(false);
 });
 it('does nothing when confirmation is declined', async () => {
-  const h = setup(
+  const h = await setup(
     () => {
       throw Error('unexpected');
     },
@@ -99,7 +122,7 @@ it.each([
   [404, 'does not support'],
   [401, ''],
 ])('reports HTTP %s without refreshing', async (status, message) => {
-  const h = setup(() => reply({}, status));
+  const h = await setup(() => reply({}, status));
   await h.ctx.clearDownloadHistory();
   expect(h.calls).toHaveLength(1);
   expect(h.toasts).toHaveLength(1);
@@ -107,18 +130,18 @@ it.each([
   if (message) expect(h.toasts[0]).toContain(message);
 });
 it('localizes network errors and handles an idempotent empty response', async () => {
-  const h = setup(() => {
+  const h = await setup(() => {
     throw new TypeError('Failed to fetch');
   });
   await h.ctx.clearDownloadHistory();
   expect(h.toasts[0]).toBe(h.language.t('history.networkError'));
-  const e = setup((u) => reply(u.endsWith('/clear') ? { cleared: 0 } : []));
+  const e = await setup((u) => reply(u.endsWith('/clear') ? { cleared: 0 } : []));
   await e.ctx.clearDownloadHistory();
   expect(e.toasts.at(-1)).toBe(e.language.t('history.empty'));
 });
 it('rejects malformed responses and suppresses duplicate clicks', async () => {
   let resolve;
-  const h = setup(
+  const h = await setup(
     () =>
       new Promise((r) => {
         resolve = r;
@@ -136,7 +159,7 @@ it('rejects malformed responses and suppresses duplicate clicks', async () => {
 it('uses the real request guard to stop an older poll repainting cleared rows', async () => {
   let oldReply, freshReply,
     reads = 0;
-  const h = setup((u) => {
+  const h = await setup((u) => {
     if (u.endsWith('/clear')) return reply({ cleared: 1 });
     if (reads++ === 0)
       return new Promise((r) => {
@@ -159,7 +182,7 @@ it('uses the real request guard to stop an older poll repainting cleared rows', 
 });
 it('does not refresh another NAS after a profile switch', async () => {
   let resolve;
-  const h = setup(
+  const h = await setup(
     () =>
       new Promise((r) => {
         resolve = r;
@@ -173,8 +196,8 @@ it('does not refresh another NAS after a profile switch', async () => {
   expect(h.calls).toHaveLength(1);
   expect(h.toasts).toEqual([]);
 });
-it('has strings for every supported locale', () => {
-  const h = setup(() => reply([]));
+it('has strings for every supported locale', async () => {
+  const h = await setup(() => reply([]));
   const english = {};
   for (const k of ['clear','tooltip','confirm','unsupported','invalidResponse','cleared','empty','networkError']) english[k] = h.language.t('history.'+k,{nas:'NAS',count:2});
   for (const lang of h.language.SUPPORTED_LANGS) {
@@ -196,11 +219,24 @@ it('has strings for every supported locale', () => {
   }
 });
 
-it('does not include a job that finishes while confirmation is open', async () => {
-  const h = setup(u => reply(u.endsWith('/clear') ? {cleared:3}:[]), () => {
-    h.ctx.__eval("jobs.push(withJobTarget({id:'new-failure',status:'failed'},currentNasTarget()))");
+it('keeps the original cutoff and exclusions if the snapshot changes during confirmation', async () => {
+  const h = await setup(u => reply(u.endsWith('/clear') ? { cleared: 3 } : []), () => {
+    h.ctx.__eval(`recentJobsState.clearSnapshot = buildHistoryClearSnapshot([
+      { id: 'downloading', status: 'failed', created_at: '2026-11-01T10:00:00' },
+      { id: 'new', status: 'completed', created_at: '2026-11-01T13:00:00' },
+    ])`);
     return true;
   });
   await h.ctx.clearDownloadHistory();
-  expect(JSON.parse(h.calls[0].options.body).job_ids).toEqual(['a','b','c']);
+  expect(JSON.parse(h.calls[0].options.body)).toEqual(expectedSnapshot);
+});
+
+it('does not clear with a truncated active list or a snapshot from another NAS', async () => {
+  const h = await setup(() => reply([]), () => true, reply(initialJobs, 200, false));
+  await h.ctx.clearDownloadHistory();
+  expect(h.toasts.at(-1)).toBe(h.language.t('history.unsupported'));
+  h.ctx.__eval("settings={nasEndpoint:'http://nas-b:52052',apiKey:'key-b'};");
+  await h.ctx.clearDownloadHistory();
+  expect(h.toasts.at(-1)).toBe(h.language.t('jobs.unavailable.short'));
+  expect(h.calls).toEqual([]);
 });

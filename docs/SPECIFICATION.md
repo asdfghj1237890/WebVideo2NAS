@@ -227,7 +227,7 @@ services:
 |--------|----------|-------------|
 | POST | `/api/download` | Submit new download job |
 | GET | `/api/jobs` | List visible history and unfinished jobs |
-| POST | `/api/history/clear` | Soft-clear the supplied finished job IDs; keep videos and cleanup metadata |
+| POST | `/api/history/clear` | Soft-clear finished history through the panel's last snapshot |
 | GET | `/api/jobs/{id}` | Get job details |
 | DELETE | `/api/jobs/{id}` | Cancel/delete job |
 | GET | `/api/status` | System status |
@@ -237,7 +237,9 @@ services:
 | POST | `/api/jobs/{id}/finalize` | Browser-side: queue FFmpeg mux |
 | POST | `/api/jobs/{id}/abort` | Browser-side: fail job and clean staging |
 
-`POST /api/history/clear` requires `{ "job_ids": ["uuid", ...] }` (at most 1,000 IDs) and returns `{ "cleared": N }`. The panel snapshots the finished entries currently shown before asking for confirmation; entries that finish later are not included. The endpoint marks matching terminal rows with `cleared_at` and logs the affected count. It never removes files, job rows or metadata. List filtering happens before pagination; known-ID reads and staging cleanup retain access. A worker status change clears the marker, including a late completion after a reaper failure. Repeated writes of the same status leave cleared history hidden.
+`POST /api/history/clear` accepts `created_through` (the newest `created_at` from the selected NAS's complete active-job snapshot), `unfinished_job_ids`, and `failed_job_ids` (up to 1,000 UUIDs per list). Before confirmation the panel captures those values from `GET /api/jobs?include_active=true`. The endpoint marks terminal rows created at or before the cutoff with `cleared_at`, including rows outside the displayed window. It excludes jobs that were unfinished, and jobs that were shown as failed but have since changed status. It logs and returns the affected count as `{ "cleared": N }`.
+
+The clear keeps files, job rows and metadata. List filtering happens before pagination, while known-ID reads and staging cleanup retain access. Normal worker status changes, retry requeueing and successful cancellation reset the marker. Repeated writes of the same status leave cleared history hidden.
 
 #### 3.2.3 Download Worker Logic
 
