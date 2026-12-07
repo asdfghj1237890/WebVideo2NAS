@@ -4,7 +4,27 @@
   'use strict';
   const MAX_TEXT = 2 * 1024 * 1024;
   const MAX_URL = 8192;
-  const MAX_REFS = 20000;
+  // About 5.5 hours of 2 s segments, so a long VOD stays matchable end to end.
+  const MAX_REFS = 10000;
+  // Per-tab budgets. One stored playlist never exceeds MAX_REFS references or
+  // MAX_TEXT characters, so the newest one always fits. Two full-length tracks
+  // plus their masters fit by count; by characters, two playlists at the
+  // MAX_TEXT limit fill the tab.
+  const TAB_MAX_REFS = 2 * MAX_REFS + 4000;
+  // Per body: URL parses, and the characters they handle (base plus
+  // reference), so a long page-chosen base URL cannot make each parse costly.
+  const MAX_PARSES = 2 * MAX_REFS;
+  const MAX_PARSE_CHARS = 8 * MAX_TEXT;
+  const TAB_MAX_CHARS = 2 * MAX_TEXT;
+  const TAB_MAX_MANIFESTS = 64;
+  // A live playlist keeps this many recently listed segments across refreshes,
+  // so a request that lags a refresh still matches.
+  const LIVE_MEDIA_KEEP = 2048;
+  // Page-supplied bodies per tab, across all frames: a start-up burst, then a
+  // steady rate. Parsing is the expensive step, so every body takes a token.
+  const BODY_BURST = 8;
+  const BODY_PER_SECOND = 2;
+  const MAX_BUDGET_TABS = 1024;
   function key(raw, base) {
     try {
       if (typeof raw !== 'string' || raw.length > MAX_URL) return null;
@@ -28,23 +48,63 @@
     const media = new Set(),
       children = new Set(),
       initialization = new Set();
-    let next = null,
+    // A live playlist lists its oldest segments first. When one is longer
+    // than the budget, keep its newest segments; a VOD keeps its first ones.
+    const live = !text.includes('#EXT-X-ENDLIST') && !/#EXT-X-PLAYLIST-TYPE:\s*VOD/.test(text);
+    // Live media refs in listing order; entries before `head` were dropped.
+    // An array, because repeatedly taking the first entry of a Set that is
+    // being deleted from the front is slow.
+    const order = [];
+    let head = 0,
+      next = null,
       referenceChars = 0,
       lines = 0,
+      attempts = 0,
+      work = 0,
       truncated = false;
+    function full(length) {
+      return media.size + children.size + initialization.size >= MAX_REFS || referenceChars + length > MAX_TEXT;
+    }
+    function exhausted() {
+      return attempts > MAX_PARSES || work > MAX_PARSE_CHARS;
+    }
     function add(target, raw) {
+      // In a full live window, media and init sections make room by dropping
+      // the oldest media refs; init sections must be recorded so a request
+      // for one is never taken as playback.
+      const sliding = live && target !== children;
+      if (!sliding && full(0)) {
+        truncated = true;
+        return;
+      }
+      // URL parsing is the costly step, and its cost grows with the length
+      // of the resolved URL: bound both the count and the size per body.
+      attempts++;
+      work += base.length + raw.length;
+      if (exhausted()) {
+        truncated = true;
+        return;
+      }
       const value = key(raw, base);
       if (!value || target.has(value)) return;
-      if (media.size + children.size + initialization.size >= MAX_REFS || referenceChars + value.length > MAX_TEXT) {
+      while (sliding && head < order.length && full(value.length)) {
+        const oldest = order[head];
+        order[head++] = undefined;
+        media.delete(oldest);
+        referenceChars -= oldest.length;
+        truncated = true;
+      }
+      if (full(value.length)) {
         truncated = true;
         return;
       }
       target.add(value);
+      if (live && target === media) order.push(value);
       referenceChars += value.length;
     }
     // Iterate lazily so newline-heavy input does not allocate millions of rows.
     for (const matchLine of text.matchAll(/[^\r\n]+/g)) {
-      if (++lines > 40000 || truncated) {
+      if (++lines > 40000 || exhausted() || (truncated && !live)) {
         truncated = true;
         break;
       }
@@ -105,19 +165,44 @@
   }
   function createTracker(options = {}) {
     const tabs = new Map();
+    const budgets = new Map();
     const ttl = options.ttl || 120000;
     const clock = options.now || Date.now;
-    function canonical(s, url) {
-      let k = key(url);
+    // The body budget runs on a monotonic clock, so wall-clock steps can
+    // neither refill it nor freeze it.
+    const bodyClock = options.now
+      || (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? () => performance.now() : Date.now);
+    function resolve(s, k) {
       for (let i = 0; k && s.aliases.has(k) && i < 8; i++) k = s.aliases.get(k);
       return k;
+    }
+    function canonical(s, url) {
+      return resolve(s, key(url));
+    }
+    function takeBodyToken(tabId) {
+      const now = bodyClock();
+      let b = budgets.get(tabId);
+      if (!b) {
+        b = { tokens: BODY_BURST, at: now };
+        budgets.set(tabId, b);
+        while (budgets.size > MAX_BUDGET_TABS) budgets.delete(budgets.keys().next().value);
+      }
+      // A clock that steps back must not refill the bucket twice.
+      b.tokens = Math.min(BODY_BURST, b.tokens + (Math.max(0, now - b.at) * BODY_PER_SECOND) / 1000);
+      b.at = Math.max(b.at, now);
+      if (b.tokens < 1) return false;
+      b.tokens -= 1;
+      return true;
     }
     function index(s) {
       s.mediaOwners.clear(); s.parents.clear();
       for (const row of s.manifests.values()) {
         for (const [values, target] of [[row.media, s.mediaOwners], [row.children, s.parents]]) {
           for (const value of values) {
-            const url = canonical(s, value);
+            // Stored references are already normalised by parse(); only
+            // aliases can change, so no URL is parsed again here.
+            const url = resolve(s, value);
             if (!target.has(url)) target.set(url, new Set());
             target.get(url).add(row);
           }
@@ -134,7 +219,7 @@
       for (const [url, at] of s.recent) if (clock() - at > ttl) s.recent.delete(url);
       let expired = false;
       for (const [url, row] of s.manifests) {
-        if (clock() - Math.max(row.seenAt,row.lastMediaAt) > 10*60000) {
+        if (clock() - activity(row) > 10*60000) {
           s.manifests.delete(url); expired = true;
         }
       }
@@ -154,44 +239,76 @@
         }
       }
     }
-    function trim(s) {
-      while (s.manifests.size > 64) {
-        const victim = [...s.manifests.values()].find(row => !row.children.size) || s.manifests.values().next().value;
-        s.manifests.delete(victim.url);
-      }
-      let count = [...s.manifests.values()].reduce((n,row) => n + row.media.size + row.children.size,0);
-      // Keep master links and share the media budget across separate tracks.
+    // childSeenAt: a master is posted before its variants and gets evidence
+    // only once a segment plays, and a VOD master is posted only once. It
+    // counts as seen whenever one of its child playlists is, so trimming and
+    // expiry do not drop it ahead of the variants it lists.
+    function activity(row) {
+      return Math.max(row.seenAt, row.lastMediaAt, row.childSeenAt);
+    }
+    // Evict whole playlists, least recently active first (media playlists
+    // before masters on a tie), until the tab is within budget. References
+    // inside a playlist are never thinned, so a kept playlist matches fully.
+    function trim(s, keep) {
+      let refs = 0, chars = 0;
       for (const row of s.manifests.values()) {
-        for (const url of row.media) {
-          if (count <= 4096) break;
-          row.media.delete(url); count--;
-        }
+        refs += row.media.size + row.children.size;
+        chars += row.chars;
       }
-      while (count > 4096) {
-        const row = s.manifests.values().next().value;
-        count -= row.children.size;
-        s.manifests.delete(row.url);
+      while (s.manifests.size > TAB_MAX_MANIFESTS || refs > TAB_MAX_REFS || chars > TAB_MAX_CHARS) {
+        let victim = null;
+        for (const row of s.manifests.values()) {
+          if (row === keep) continue;
+          if (!victim || activity(row) < activity(victim)
+              || (activity(row) === activity(victim) && victim.children.size && !row.children.size)) victim = row;
+        }
+        if (!victim) break;
+        s.manifests.delete(victim.url);
+        refs -= victim.media.size + victim.children.size;
+        chars -= victim.chars;
       }
     }
     return {
       observeManifest(tabId,url,text,requestedUrl) {
-        const parsed = parse(url,text), s = state(tabId);
-        if (!parsed || !s) return false;
+        const s = state(tabId);
+        if (!s || !takeBodyToken(tabId)) return false;
+        const parsed = parse(url,text);
+        if (!parsed) return false;
         const alias = key(requestedUrl);
         if (alias && alias !== parsed.url) {
           s.aliases.set(alias,parsed.url);
           while (s.aliases.size > 128) s.aliases.delete(s.aliases.keys().next().value);
         }
+        let chars = 0;
+        for (const ref of parsed.media) chars += ref.length;
+        for (const ref of parsed.children) chars += ref.length;
         const old = s.manifests.get(parsed.url);
-        if (old) for (const resource of old.media) {
-          if (parsed.media.size >= 2048) break;
-          parsed.media.add(resource);
+        if (old) {
+          // Media sets are stored oldest first. Carry the newest refs that a
+          // live refresh dropped, ahead of the new list, within the row limits.
+          const carried = [], previous = [...old.media];
+          const room = Math.max(LIVE_MEDIA_KEEP, parsed.media.size) - parsed.media.size;
+          for (let i = previous.length - 1; i >= 0 && carried.length < room; i--) {
+            const ref = previous[i];
+            if (parsed.media.has(ref)) continue;
+            if (parsed.media.size + parsed.children.size + carried.length >= MAX_REFS
+                || chars + ref.length > MAX_TEXT) break;
+            carried.push(ref);
+            chars += ref.length;
+          }
+          if (carried.length) parsed.media = new Set([...carried.reverse(), ...parsed.media]);
         }
-        parsed.media = new Set([...parsed.media].slice(0,2048));
-        const row = {...parsed,seenAt:clock(),lastMediaAt:old?.lastMediaAt || 0};
+        const row = {...parsed,chars,seenAt:clock(),lastMediaAt:old?.lastMediaAt || 0,childSeenAt:old?.childSeenAt || 0};
         for (const resource of row.media) row.lastMediaAt = Math.max(row.lastMediaAt,s.recent.get(resource) || 0);
+        // The index still predates this body, so an aliased child is keyed by
+        // the URL its master listed.
+        for (const k of [parsed.url, alias]) {
+          for (const parent of (k && s.parents.get(k)) || []) {
+            if (parent !== old) parent.childSeenAt = row.seenAt;
+          }
+        }
         s.manifests.delete(parsed.url); s.manifests.set(parsed.url,row);
-        trim(s); index(s); s.affected.clear();
+        trim(s,row); index(s); s.affected.clear();
         propagate(s,s.manifests.values());
         return true;
       },
@@ -222,8 +339,22 @@
         const s = state(tabId);
         return !!s && s.mediaOwners.has(key(url));
       },
+      usage(tabId) {
+        const s = tabs.get(tabId);
+        let refs = 0, chars = 0;
+        for (const row of s ? s.manifests.values() : []) {
+          refs += row.media.size + row.children.size;
+          chars += row.chars;
+        }
+        return { manifests: s ? s.manifests.size : 0, refs, chars };
+      },
+      // Navigation keeps the body budget, so reloading cannot refill it.
       clearTab(tabId) { tabs.delete(tabId); },
+      forgetTab(tabId) { tabs.delete(tabId); budgets.delete(tabId); },
     };
   }
-  root.WV2NHlsPlayback = { parse, createTracker, isDashManifest, MAX_TEXT };
+  root.WV2NHlsPlayback = {
+    parse, createTracker, isDashManifest, MAX_TEXT, MAX_REFS,
+    TAB_MAX_REFS, TAB_MAX_CHARS, LIVE_MEDIA_KEEP, BODY_BURST, BODY_PER_SECOND,
+  };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

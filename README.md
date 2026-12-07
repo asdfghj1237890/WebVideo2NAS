@@ -74,7 +74,7 @@ This system enables you to:
 - ✅ One-click send to NAS
 - ✅ Side panel interface for easy access
 - ✅ Browser-side HLS/DASH mode for cookie/IP-bound streams
-- ✅ Scoped literal CDN header rules for long signed paths; each download reserves at most 2,000 of Chrome’s 5,000 session rules
+- ✅ Scoped literal CDN header rules for long signed paths; each download uses at most 2,000 of Chrome’s 5,000 session rules, and a full quota stops the download with a message saying so
 - ✅ Live browser-side upload progress with separate CDN/NAS transfer rates, plus NAS job progress
 - ✅ Trusted cross-site CDN allowlist with exact-host one-click add
 - ✅ Cookie & header forwarding for authenticated streams

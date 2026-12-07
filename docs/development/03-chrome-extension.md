@@ -86,7 +86,7 @@ let pageThumbnailsByTab = {};      // og:image / <video poster> cache
 let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 ```
 
-觀察到的 HLS 內容可將 MP4、無副檔名或跨 CDN 的實際媒體請求對應至播放清單。以 URL index 找受影響的 row 與父播放清單，媒體請求不再逐一掃描整個偵測列表；導覽與關閉分頁會清除此狀態。每分頁快取最多 64 個播放清單、4,096 個引用，先移除 media 引用以保留 master 關係，單一 media 最多保留 2,048 個引用。頁面文字不可信，疑似片段只能標示，不能刪除 row 或阻止後續偵測。
+觀察到的 HLS 內容可將 MP4、無副檔名或跨 CDN 的實際媒體請求對應至播放清單。以 URL index 找受影響的 row 與父播放清單，媒體請求不再逐一掃描整個偵測列表；導覽與關閉分頁會清除此狀態。每分頁快取最多 64 個播放清單、24,000 個引用、4 Mi 字元；超出時整份移除最久沒有活動的播放清單（master 以它最新的子清單計時；同樣久時先移除 media playlist），保留下來的播放清單不會被抽掉引用。單一播放清單最多 10,000 個引用，超過時直播保留最新的、VOD 保留最前面的；直播重新整理時，另外保留最近被移出視窗的引用，合計最多 2,048 個（新清單本身更長時以新清單為準）。頁面文字不可信，疑似片段只能標示，不能刪除 row 或阻止後續偵測。
 
 ### 2.2 sidepanel.js — UI
 
@@ -114,7 +114,7 @@ let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 2. **接 inject.js 的媒體訊息**（透過 `window.postMessage` 跨 world 傳遞）：`WV2NAS_MANIFEST_DETECTED` forward 成 `manifestDetected`；`WV2NAS_DIRECT_DASH_DETECTED` forward 成 `directDashDetected`
 3. **偵測 user 點影片（`videoStartedPlaying`）** — 跟單純 webRequest 偵測不同，這是「user 真的看了哪個」的訊號，sidepanel 用來標 "Now Playing"
 
-每個 frame 每秒最多轉送 4 份 HLS body，UTF-8 大小最多 2 MiB；超額仍傳 URL。分析最多 20,000 個引用，解析後的 URL 展開與行數也有上限。
+每個 frame 每秒最多轉送 4 份 HLS body，UTF-8 大小最多 2 MiB；超額仍傳 URL。Background 另以每分頁額度限制分析：一次最多 8 份，之後每秒 2 份，所有 frame 共用，導覽不會重置；超額只略過分析，URL 偵測照常。分析最多 10,000 個引用，解析後的 URL 展開與行數也有上限；已存的引用不會因為新的 body 重新解析。
 
 ### 2.4 inject.js — fetch/XHR interceptor in MAIN world
 
@@ -356,7 +356,7 @@ Allowlist **只**放鬆 master URL 的同站檢查;hard rejections(私網 IP / l
 
 masterTrustedForDnr 也諮詢 allowlist — 不然 CORS-relax 沒裝、cross-site response 拿回來是 opaque,`manifest_text` 讀不到。
 
-Header rules 使用起點錨定的 literal `urlFilter` 目錄前綴，保留可信 CDN、extension initiator、resource types 與 header actions。含 `*`、`|`、`^` 或非 ASCII 的前綴仍使用個別 escaped regex；不再把不同目錄打包進 regex。每個下載最多 2,000 條，為其他下載保留 Chrome 共用的 5,000 條 session quota；超額明確失敗，atomic 安裝與 cleanup 維持既有行為。
+Header rules 使用起點錨定的 literal `urlFilter` 目錄前綴，保留可信 CDN、extension initiator、resource types 與 header actions。含 `*`、`|`、`^` 或非 ASCII 的前綴仍使用個別 escaped regex；不再把不同目錄打包進 regex。每個下載最多 2,000 條，為其他下載保留 Chrome 共用的 5,000 條 session quota；超過單一下載上限，或共用 quota（含 regex 規則上限）已滿時明確失敗，通知會說明是哪個上限，atomic 安裝與 cleanup 維持既有行為。
 
 Rule ID 從 1,000,000 起，每個 slot 10,000 個（request/response 各 5,000）；舊 job 保留明確 cleanup ID 與 slot，不會被新 layout 覆蓋。`tests/manual/dnr-smoke.html` 只在本機 Chrome 安裝 1,002 條測試規則，逐條核對前綴、initiator、resource type 與 actions，再清除測試 namespace。無外部請求；若 cleanup 失敗，重跑會先重試清除，不影響其他 job 的規則。Release 前仍應在 Chrome 核對。
 

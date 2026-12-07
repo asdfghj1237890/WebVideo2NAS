@@ -1263,3 +1263,59 @@ describe('sendToNAS: routes URLs that would 422 directly to NAS-direct', () => {
   });
 
 });
+
+describe('runBrowserSideJob: a full DNR quota names the limit', () => {
+  const job = () => ({
+    nasEndpoint: 'http://nas.local:52052',
+    apiKey: 'test-key',
+    requestBody: {
+      url: 'https://cdn.protected.example.com/auth/master.m3u8',
+      title: 'Test',
+      referer: 'https://protected.example.com/watch',
+      headers: { 'User-Agent': 'Mozilla/5.0 player' },
+      source_page: 'https://protected.example.com/watch',
+    },
+    title: 'Test',
+    pageUrl: 'https://protected.example.com/watch',
+    formatHint: 'm3u8',
+  });
+  function load(chromeError, existing) {
+    const chrome = makeChromeStub([]);
+    chrome.declarativeNetRequest.updateSessionRules = vi.fn(async (args) => {
+      if ((args.addRules || []).length) throw chromeError;
+    });
+    if (existing) chrome.declarativeNetRequest.getSessionRules = vi.fn(async () => existing);
+    const fetchStub = vi.fn();
+    const ctx = loadScriptIntoContext(BACKGROUND_SCRIPT, {
+      chrome, fetch: fetchStub, AbortController, AbortSignal,
+    });
+    ctx.userSettings = { showNotifications: false };
+    return { ctx, fetchStub };
+  }
+  const inUse = (n) => Array.from({ length: n }, (_, i) => ({ id: i + 1 }));
+
+  it('reports the shared session quota and how many rules other downloads use', async () => {
+    const { ctx, fetchStub } = load(new Error('Session rule count exceeded.'), inUse(4999));
+    await expect(ctx.runBrowserSideJob(job())).rejects.toThrow(
+      /limit of 5,000 header rules is full: this download needs \d+, and other browser-side downloads are using 4,999/,
+    );
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('recognises a full quota from the rule count when Chrome words it differently', async () => {
+    const { ctx } = load(new Error('Internal error.'), inUse(4999));
+    await expect(ctx.runBrowserSideJob(job())).rejects.toThrow(/limit of 5,000 header rules is full/);
+  });
+
+  it('names the pattern-matched (regex) rule limit separately', async () => {
+    const { ctx } = load(new Error('Session rule count for regex rules exceeded.'), inUse(10));
+    await expect(ctx.runBrowserSideJob(job())).rejects.toThrow(/pattern-matched header rules is full/);
+  });
+
+  it('passes other DNR errors through unchanged', async () => {
+    const { ctx } = load(new Error('Invalid rule.'), inUse(10));
+    await expect(ctx.runBrowserSideJob(job())).rejects.toThrow(/^Invalid rule\.$/);
+    const { ctx: noList } = load(new Error('Invalid rule.'));
+    await expect(noList.runBrowserSideJob(job())).rejects.toThrow(/^Invalid rule\.$/);
+  });
+});

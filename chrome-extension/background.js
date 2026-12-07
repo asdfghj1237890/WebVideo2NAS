@@ -1665,7 +1665,7 @@ function updateBadge(tabId) {
 
 // Clean up when tab is closed
 chrome.tabs.onRemoved.addListener((tabId) => {
-  hlsPlaybackTracker.clearTab(tabId);
+  hlsPlaybackTracker.forgetTab(tabId);
   hlsRowsByTab.delete(tabId);
   delete currentTabUrls[tabId];
   delete currentTabUrlKeys[tabId];
@@ -2938,6 +2938,51 @@ function _wv2nasReleaseDnrSlot(slot) {
   _wv2nasBrowserPipelineCore.releaseDnrSlot(_wv2nasUsedDnrSlots, slot);
 }
 
+// Adding header rules: Chrome rejects the whole update when a session-rule
+// quota is full and reports only a generic message. Say which limit was hit.
+async function _wv2nasUpdateSessionRules(update) {
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules(update);
+  } catch (err) {
+    throw await _wv2nasExplainDnrQuotaError(err, update);
+  }
+}
+
+async function _wv2nasExplainDnrQuotaError(err, update) {
+  const text = String((err && err.message) || err);
+  const addRules = update.addRules || [];
+  let existing = null;
+  try {
+    existing = await chrome.declarativeNetRequest.getSessionRules();
+  } catch (_e) {
+    existing = null;
+  }
+  const removing = new Set(update.removeRuleIds || []);
+  const others = Array.isArray(existing)
+    ? existing.filter((r) => !removing.has(r.id)).length
+    : null;
+  const limit = _wv2nasBrowserPipelineCore.DNR_MAX_SESSION_RULES;
+  const reportedQuota = /rule count/i.test(text) && /exceed/i.test(text);
+  if (!reportedQuota && !(others !== null && others + addRules.length > limit)) return err;
+  let message;
+  if (reportedQuota && /regex/i.test(text)) {
+    const patterns = addRules.filter((r) => r.condition && r.condition.regexFilter).length;
+    message = `Chrome's limit on pattern-matched header rules is full; this download needs ${patterns} `
+      + '(CDN paths containing *, ^, | or non-ASCII characters need them). '
+      + 'Wait for other browser-side downloads to finish, then retry; '
+      + 'if none are running, this stream has too many such paths for a browser-side download.';
+  } else {
+    const used = others === null ? 'the rest' : others.toLocaleString('en-US');
+    message = `Chrome's limit of ${limit.toLocaleString('en-US')} header rules is full: `
+      + `this download needs ${addRules.length.toLocaleString('en-US')}, and other browser-side downloads are using ${used}. `
+      + 'Wait for one to finish, then retry.';
+  }
+  const explained = new Error(message);
+  explained.cause = err;
+  explained.dnrQuotaExceeded = true;
+  return explained;
+}
+
 var _wv2nasBuildDnrRules = _wv2nasBrowserPipelineCore.buildDnrRules;
 var _wv2nasIsTrustedDnrUrl = _wv2nasBrowserPipelineCore.isTrustedDnrUrl;
 var _wv2nasIsTrustedSegmentDnrUrl = _wv2nasBrowserPipelineCore.isTrustedSegmentDnrUrl;
@@ -3435,7 +3480,7 @@ async function _wv2nasInstallVariantDnrRule(variantUrl, dnrContext, trusted = fa
   });
   if (variantRules.length === 0) return;
   const variantRuleIds = variantRules.map((r) => r.id);
-  await chrome.declarativeNetRequest.updateSessionRules({
+  await _wv2nasUpdateSessionRules({
     removeRuleIds: variantRuleIds,
     addRules: variantRules,
   });
@@ -4125,7 +4170,7 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
     });
     if (phase1Rules.length > 0) {
       const phase1Ids = phase1Rules.map((r) => r.id);
-      await chrome.declarativeNetRequest.updateSessionRules({
+      await _wv2nasUpdateSessionRules({
         removeRuleIds: phase1Ids,
         addRules: phase1Rules,
       });
@@ -4308,7 +4353,7 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
       // but before the post-update persist, the boot watchdog still has
       // every rule ID it must remove.
       await _wv2nasPersistBrowserJob(jobKey, { ruleIds: idsToRemove });
-      await chrome.declarativeNetRequest.updateSessionRules({
+      await _wv2nasUpdateSessionRules({
         removeRuleIds: idsToRemove,
         addRules: rules,
       });

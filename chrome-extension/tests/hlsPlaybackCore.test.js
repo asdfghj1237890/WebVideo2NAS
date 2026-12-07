@@ -185,4 +185,181 @@ it('retains master links and matching for long video and audio playlists', () =>
   expect(tracker.observeRequest(1,'https://cdn.example/a100.mp4')).toBe(true);
   expect(tracker.evidence(1,audio)).toBeGreaterThan(0);
   expect(tracker.affectedPlaylists(1)).toContain(master);
+  // Segments past the first 2,048 stay matchable for both tracks.
+  expect(tracker.observeRequest(1,'https://cdn.example/v2999.mp4')).toBe(true);
+  expect(tracker.observeRequest(1,'https://cdn.example/a2999.mp4')).toBe(true);
+});
+
+describe('tracker budgets', () => {
+  const vod = (prefix, count) => '#EXTM3U\n' + Array.from({ length: count }, (_, i) => `#EXTINF:2,\n${prefix}${i}.ts\n`).join('') + '#EXT-X-ENDLIST\n';
+
+  it('keeps a long VOD matchable from start to end', () => {
+    const helper = core(), tracker = helper.createTracker();
+    expect(tracker.observeManifest(1, child, vod('s', helper.MAX_REFS))).toBe(true);
+    for (const i of [0, 2048, 4500, helper.MAX_REFS - 1]) {
+      expect(tracker.observeRequest(1, new URL(`s${i}.ts`, child).href)).toBe(true);
+    }
+  });
+
+  it('keeps the newest live window of every track, dropping the oldest carried refs', () => {
+    let now = 1000;
+    const helper = core(), tracker = helper.createTracker({ now: () => now });
+    const video = 'https://cdn.example/live/video.m3u8', audio = 'https://cdn.example/live/audio.m3u8';
+    tracker.observeManifest(1, master, `#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="${audio}"\n#EXT-X-STREAM-INF:BANDWIDTH=1\n${video}\n`);
+    const live = (prefix, from, count) => '#EXTM3U\n' + Array.from({ length: count }, (_, i) => `#EXTINF:2,\n${prefix}${from + i}.ts\n`).join('');
+    // The audio playlist is refreshed less often than the video playlist.
+    tracker.observeManifest(1, audio, live('a', 0, 2048));
+    for (let start = 0; start <= 3000; start += 100) {
+      now += 1000;
+      expect(tracker.observeManifest(1, video, live('v', start, 100))).toBe(true);
+    }
+    now += 1000;
+    tracker.observeManifest(1, audio, live('a', 6, 2048));
+    const ref = (name) => new URL(name, video).href;
+    expect(tracker.observeRequest(1, ref('v3099.ts'))).toBe(true);
+    expect(tracker.observeRequest(1, ref('a2053.ts'))).toBe(true);
+    expect(tracker.observeRequest(1, ref('a6.ts'))).toBe(true);
+    // A window that already holds 2,048 refs carries no older ones.
+    expect(tracker.observeRequest(1, ref('a5.ts'))).toBe(false);
+    // Video carries the newest 2,048 refs: v1052..v3099.
+    expect(tracker.observeRequest(1, ref(`v${3100 - helper.LIVE_MEDIA_KEEP}.ts`))).toBe(true);
+    expect(tracker.observeRequest(1, ref(`v${3099 - helper.LIVE_MEDIA_KEEP}.ts`))).toBe(false);
+    expect(tracker.evidence(1, master)).toBe(now);
+  });
+
+  it('bounds a tab by characters as well as by references', () => {
+    let now = 1000;
+    const helper = core(), tracker = helper.createTracker({ now: () => now });
+    const longBase = (n) => `https://cdn.example/${n}${'p'.repeat(8000)}/index.m3u8`;
+    const shortRefs = vod('s', 400);
+    for (let n = 0; n < 4; n++) {
+      now += 1000;
+      expect(tracker.observeManifest(1, longBase(n), shortRefs)).toBe(true);
+    }
+    const usage = tracker.usage(1);
+    expect(usage.chars).toBeLessThanOrEqual(helper.TAB_MAX_CHARS);
+    expect(usage.manifests).toBe(2);
+    expect(tracker.observeRequest(1, new URL('s0.ts', longBase(3)).href)).toBe(true);
+    expect(tracker.observeRequest(1, new URL('s0.ts', longBase(0)).href)).toBe(false);
+  });
+
+  it('evicts the least recently active playlist, not the one being played', () => {
+    let now = 1000;
+    const helper = core(), tracker = helper.createTracker({ now: () => now });
+    const url = (name) => `https://cdn.example/${name}/index.m3u8`;
+    tracker.observeManifest(1, url('a'), vod('a', helper.MAX_REFS));
+    now += 1000;
+    tracker.observeManifest(1, url('b'), vod('b', helper.MAX_REFS));
+    now += 1000;
+    expect(tracker.observeRequest(1, new URL('a5.ts', url('a')).href)).toBe(true);
+    now += 1000;
+    tracker.observeManifest(1, url('c'), vod('c', helper.MAX_REFS));
+    expect(tracker.usage(1).refs).toBeLessThanOrEqual(helper.TAB_MAX_REFS);
+    expect(tracker.observeRequest(1, new URL('a6.ts', url('a')).href)).toBe(true);
+    expect(tracker.observeRequest(1, new URL('c6.ts', url('c')).href)).toBe(true);
+    expect(tracker.observeRequest(1, new URL('b6.ts', url('b')).href)).toBe(false);
+  });
+
+  it('limits page-supplied bodies per tab, across navigation, until the tab closes', () => {
+    let now = 1000;
+    const helper = core(), tracker = helper.createTracker({ now: () => now });
+    for (let i = 0; i < helper.BODY_BURST; i++) expect(tracker.observeManifest(1, child, mediaText)).toBe(true);
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(false);
+    expect(tracker.observeManifest(2, child, mediaText)).toBe(true);
+    tracker.clearTab(1);
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(false);
+    now += 1000 / helper.BODY_PER_SECOND;
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(true);
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(false);
+    tracker.forgetTab(1);
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(true);
+  });
+
+  it('keeps the newest segments of a live window longer than the budget, the first of a VOD', () => {
+    const helper = core(), total = helper.MAX_REFS + 1000;
+    const body = (ended) => '#EXTM3U\n' + Array.from({ length: total }, (_, i) => `#EXTINF:2,\ns${i}.ts\n`).join('') + (ended ? '#EXT-X-ENDLIST\n' : '');
+    const has = (parsed, i) => parsed.media.has(new URL(`s${i}.ts`, child).href);
+    const live = helper.parse(child, body(false)), ended = helper.parse(child, body(true));
+    expect(live.truncated).toBe(true);
+    expect(live.media.size).toBe(helper.MAX_REFS);
+    expect(has(live, total - 1) && has(live, 1000) && !has(live, 999)).toBe(true);
+    expect(has(ended, 0) && !has(ended, total - 1)).toBe(true);
+  });
+
+  it('keeps the master when a player preloads every variant before playing', () => {
+    let now = 1000;
+    const tracker = core().createTracker({ now: () => now });
+    const variants = [0, 1, 2, 3].map((n) => `https://cdn.example/v${n}/index.m3u8`);
+    const audio = 'https://cdn.example/audio/index.m3u8';
+    tracker.observeManifest(1, master, '#EXTM3U\n' + `#EXT-X-MEDIA:TYPE=AUDIO,URI="${audio}"\n`
+      + variants.map((v) => `#EXT-X-STREAM-INF:BANDWIDTH=1\n${v}\n`).join(''));
+    for (const url of [...variants, audio]) {
+      now += 1000;
+      tracker.observeManifest(1, url, vod('s', 6000));
+    }
+    now += 1000;
+    expect(tracker.observeRequest(1, new URL('s10.ts', variants[3]).href)).toBe(true);
+    expect(tracker.observeRequest(1, new URL('s10.ts', audio).href)).toBe(true);
+    expect(tracker.evidence(1, master)).toBe(now);
+  });
+
+  it('keeps a master posted once while its variant keeps refreshing', () => {
+    let now = 1000;
+    const tracker = core().createTracker({ now: () => now });
+    const variant = 'https://cdn.example/live/v.m3u8';
+    tracker.observeManifest(1, master, `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n${variant}\n`);
+    for (let minute = 1; minute <= 12; minute++) {
+      now += 60000;
+      tracker.observeManifest(1, variant, `#EXTM3U\n#EXTINF:2,\nm${minute}.ts\n`);
+    }
+    expect(tracker.observeRequest(1, new URL('m12.ts', variant).href)).toBe(true);
+    expect(tracker.evidence(1, master)).toBe(now);
+  });
+
+  it('bounds parsing work per body when the page supplies a long base URL', () => {
+    class CountingURL extends URL {
+      constructor(...args) { super(...args); CountingURL.count++; }
+    }
+    CountingURL.count = 0;
+    const helper = loadScriptIntoContext('hlsPlaybackCore.js', { URL: CountingURL }).WV2NHlsPlayback;
+    const longBase = `https://cdn.example/${'p'.repeat(8000)}/index.m3u8`;
+    const text = '#EXTM3U\n' + '#EXT-X-PART:DURATION=1,URI="a"\n'.repeat(40000) + '#EXT-X-ENDLIST\n';
+    const parsed = helper.parse(longBase, text);
+    expect(parsed.truncated).toBe(true);
+    expect(CountingURL.count).toBeLessThan((8 * helper.MAX_TEXT) / 8000 + 100);
+  });
+
+  it('records init sections in a full live window, so an init request is not playback', () => {
+    const helper = core(), tracker = helper.createTracker();
+    const body = '#EXTM3U\n'
+      + Array.from({ length: helper.MAX_REFS }, (_, i) => `#EXTINF:2,\ns${i}.ts\n`).join('')
+      + '#EXT-X-MAP:URI="shared.mp4",BYTERANGE="100@0"\n#EXTINF:2,\n#EXT-X-BYTERANGE:100@100\nshared.mp4\n';
+    tracker.observeManifest(1, child, body);
+    expect(tracker.observeRequest(1, new URL('shared.mp4', child).href)).toBe(false);
+    expect(tracker.observeRequest(1, new URL(`s${helper.MAX_REFS - 1}.ts`, child).href)).toBe(true);
+  });
+
+  it('does not refill the body budget twice when the clock steps back', () => {
+    let now = 10000;
+    const helper = core(), tracker = helper.createTracker({ now: () => now });
+    for (let i = 0; i < helper.BODY_BURST; i++) tracker.observeManifest(1, child, mediaText);
+    now -= 5000;
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(false);
+    now += 5000;
+    expect(tracker.observeManifest(1, child, mediaText)).toBe(false);
+  });
+
+  it('does not parse stored references again for each new body', () => {
+    class CountingURL extends URL {
+      constructor(...args) { super(...args); CountingURL.count++; }
+    }
+    CountingURL.count = 0;
+    let now = 1000;
+    const tracker = loadScriptIntoContext('hlsPlaybackCore.js', { URL: CountingURL }).WV2NHlsPlayback.createTracker({ now: () => now });
+    tracker.observeManifest(1, child, vod('s', 3000));
+    now += 1000;
+    const before = CountingURL.count;
+    tracker.observeManifest(1, 'https://cdn.example/other.m3u8', '#EXTM3U\n#EXTINF:2,\nx.ts\n');
+    expect(CountingURL.count - before).toBeLessThan(10);
+  });
 });
