@@ -306,13 +306,16 @@ def test_try_download_returns_bytes_on_success(tmp_path):
         content=payload,
         headers={"Content-Type": "video/mp2t"},
     )
+    received = []
     d = SegmentDownloader(
         segments=[],
         output_dir=str(tmp_path),
         session=_StaticSession(response),
+        byte_callback=received.append,
     )
     out = d._try_download_with_headers("https://example.com/seg.ts", {}, index=0)
     assert out == payload
+    assert received == [len(payload)]
 
 
 def test_try_download_streams_non_range_body_instead_of_content_property(

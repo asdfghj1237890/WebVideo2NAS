@@ -10,6 +10,7 @@ import threading
 import time
 import logging
 import redis
+from shared.download_speed import DownloadSpeedMeter, create_speed_redis_client
 import json
 import subprocess
 import shutil
@@ -100,6 +101,10 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # Redis setup
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+
+REDIS_SOCKET_TIMEOUT_SECONDS = max(0.1, float(os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "5")))
+
+speed_redis_client = create_speed_redis_client(REDIS_URL, REDIS_SOCKET_TIMEOUT_SECONDS)
 
 # Codex adversarial-review: a long-running browser-mode finalize (50 GB
 # staged, slow NAS mux) can legitimately exceed the zombie reaper's 2h
@@ -1101,6 +1106,27 @@ class DownloadWorker:
             self.db.rollback()
             return None
 
+    def _save_download_summary(self, job_id, meter):
+        stats = meter.summary()
+        if not stats:
+            return
+        try:
+            self.db.execute(text("""
+                INSERT INTO job_metadata (job_id, download_bytes, download_seconds)
+                SELECT :job_id, :download_bytes, :download_seconds
+                WHERE EXISTS (SELECT 1 FROM jobs WHERE id = :job_id)
+                ON CONFLICT (job_id) DO UPDATE SET
+                    download_bytes = EXCLUDED.download_bytes,
+                    download_seconds = EXCLUDED.download_seconds
+            """), {"job_id": job_id, **stats})
+            self.db.commit()
+        except Exception as exc:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass  # Optional statistics must not fail an otherwise valid download.
+            logger.warning("Could not save download summary for %s: %s", job_id, exc)
+
     def _commit_published_output(
         self,
         job_id: str,
@@ -1273,6 +1299,7 @@ class DownloadWorker:
             _enforce_mpd_url_policy(job["url"])
 
             self.update_job_status(job_id, "downloading", progress=0)
+            speed_meter = DownloadSpeedMeter(speed_redis_client, job_id)
             logger.info(f"Starting MPD download: {job['url']}")
 
             # Header normalization — same as the HLS path
@@ -1467,6 +1494,7 @@ class DownloadWorker:
                 referer_trust_base=manifest_url,
                 session=shared_session,
                 require_all=True,
+                byte_callback=speed_meter.add,
             )
 
             # Progress: video gets 5-50%, audio (if present) 50-80%, mux 80-95%
@@ -1491,7 +1519,8 @@ class DownloadWorker:
                     video_progress_state["last_reported"] = progress
                     video_progress_state["next_check_time"] = now + check_interval_sec
 
-            video_files = video_downloader.download_all(video_progress_callback)
+            with speed_meter.measure():
+                video_files = video_downloader.download_all(video_progress_callback)
             # Codex review #2: for fMP4 (DASH), even one missing segment
             # produces silent media truncation in the muxed output — there
             # is no in-band gap marker and ffmpeg byte-concat just glues
@@ -1521,6 +1550,7 @@ class DownloadWorker:
                     referer_trust_base=manifest_url,
                     session=shared_session,
                     require_all=True,
+                    byte_callback=speed_meter.add,
                 )
 
                 audio_progress_state = {"next_check_time": time.monotonic() + check_interval_sec,
@@ -1538,7 +1568,8 @@ class DownloadWorker:
                         audio_progress_state["last_reported"] = progress
                         audio_progress_state["next_check_time"] = now + check_interval_sec
 
-                audio_files = audio_downloader.download_all(audio_progress_callback)
+                with speed_meter.measure():
+                    audio_files = audio_downloader.download_all(audio_progress_callback)
                 # Codex review #2 + #3: same all-or-nothing rule as video,
                 # AND don't silently degrade to video-only when MPD declared
                 # audio. MPD with an audio AdaptationSet → audio is part of
@@ -1550,6 +1581,8 @@ class DownloadWorker:
                         f"missing. MPD declared an audio AdaptationSet — refusing to "
                         f"ship video-only output that would look successful."
                     )
+
+            self._save_download_summary(job_id, speed_meter)
 
             # --- Step 5: byte-concat each track + mux with ffmpeg ---
             logger.info("Step 5: Merging video (and audio if present)")
@@ -1761,6 +1794,7 @@ class DownloadWorker:
 
             # Update status to downloading
             self.update_job_status(job_id, "downloading", progress=0)
+            speed_meter = DownloadSpeedMeter(speed_redis_client, job_id)
             logger.info(f"Starting direct download: {job['url']}")
             
             # Prepare headers
@@ -1913,14 +1947,15 @@ class DownloadWorker:
                 last_reported_progress = -1
 
                 resp = _direct_get(headers)
-                resp.raise_for_status()
                 try:
-                    with open(output_file, "wb") as f:
+                    resp.raise_for_status()
+                    with speed_meter.measure(), open(output_file, "wb") as f:
                         for chunk in resp.iter_content(chunk_size=chunk_size):
                             if not chunk:
                                 continue
                             f.write(chunk)
                             downloaded_size += len(chunk)
+                            speed_meter.add(len(chunk))
 
                             now = time.monotonic()
                             if downloaded_size >= next_check_bytes or now >= next_check_time:
@@ -2026,6 +2061,7 @@ class DownloadWorker:
                                     if not chunk:
                                         continue
                                     f.write(chunk)
+                                    speed_meter.add(len(chunk))
 
                                     now = time.monotonic()
                                     do_check = False
@@ -2059,7 +2095,7 @@ class DownloadWorker:
                                 pass
 
                     try:
-                        with ThreadPoolExecutor(max_workers=range_workers) as ex:
+                        with speed_meter.measure(), ThreadPoolExecutor(max_workers=range_workers) as ex:
                             futures = [ex.submit(_download_part, i, s, e) for (i, s, e) in ranges]
                             for fut in as_completed(futures):
                                 result = fut.result()
@@ -2113,6 +2149,7 @@ class DownloadWorker:
                 if not ok:
                     return
             
+            self._save_download_summary(job_id, speed_meter)
             # Final cancellation check before marking complete
             if self.is_job_cancelled(job_id):
                 logger.info(f"Job {job_id} was cancelled, cleaning up")
@@ -2560,6 +2597,7 @@ class DownloadWorker:
 
             # Update status to downloading
             self.update_job_status(job_id, "downloading", progress=0)
+            speed_meter = DownloadSpeedMeter(speed_redis_client, job_id)
             logger.info(f"Starting m3u8 download: {job['url']}")
             
             # Step 1: Parse m3u8 playlist (5%)
@@ -2775,6 +2813,7 @@ class DownloadWorker:
                 # for generated Referer/Origin. Captured secrets remain scoped
                 # to the original job URL via header_trust_base.
                 m3u8_url=media_playlist_url,
+                byte_callback=speed_meter.add,
                 header_trust_base=job['url'],
                 referer_trust_base=media_playlist_url,
                 session=shared_session,
@@ -2880,29 +2919,31 @@ class DownloadWorker:
                             total_failures=failed_count,
                         )
             
-            try:
-                segment_files = downloader.download_all(progress_callback)
-            except TransportThrottleAbort as throttle_err:
-                # v2.4.2: classifier-driven auto-downgrade. The parallel
-                # attempt's connection pattern (N concurrent TCP connections
-                # from one IP) is what aggressive per-IP CDNs throttle; an
-                # in-browser downloader works because the browser uses ONE
-                # persistent H2 connection and multiplexes streams on it.
-                # Retry the segments that didn't make it through one shared
-                # session sequentially — already-downloaded segments are
-                # preserved, so we only pay for the pending tail.
-                logger.warning(
-                    f"Auto-downgrade triggered after transport-dominant abort "
-                    f"({throttle_err.transport_count}/{throttle_err.total_failures} "
-                    "transport errors). Retrying remaining segments in single-"
-                    "connection sequential mode..."
-                )
-                segment_files = downloader.retry_pending_in_single_mode(progress_callback)
-                if not segment_files:
-                    # Phase 2 produced nothing — surface the original throttle
-                    # error so the user sees a meaningful recommendation.
-                    raise throttle_err
+            with speed_meter.measure():
+                try:
+                    segment_files = downloader.download_all(progress_callback)
+                except TransportThrottleAbort as throttle_err:
+                    # v2.4.2: classifier-driven auto-downgrade. The parallel
+                    # attempt's connection pattern (N concurrent TCP connections
+                    # from one IP) is what aggressive per-IP CDNs throttle; an
+                    # in-browser downloader works because the browser uses ONE
+                    # persistent H2 connection and multiplexes streams on it.
+                    # Retry the segments that didn't make it through one shared
+                    # session sequentially — already-downloaded segments are
+                    # preserved, so we only pay for the pending tail.
+                    logger.warning(
+                        f"Auto-downgrade triggered after transport-dominant abort "
+                        f"({throttle_err.transport_count}/{throttle_err.total_failures} "
+                        "transport errors). Retrying remaining segments in single-"
+                        "connection sequential mode..."
+                    )
+                    segment_files = downloader.retry_pending_in_single_mode(progress_callback)
+                    if not segment_files:
+                        # Phase 2 produced nothing — surface the original throttle
+                        # error so the user sees a meaningful recommendation.
+                        raise throttle_err
 
+            self._save_download_summary(job_id, speed_meter)
             if not segment_files:
                 explanation = explain_failures(downloader.failed_segments)
                 raise Exception(
@@ -3415,6 +3456,8 @@ def _ensure_schema() -> None:
     workers concurrently; PG handles the lock. Tolerant of failures."""
     try:
         with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS download_bytes BIGINT"))
+            conn.execute(text("ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS download_seconds DOUBLE PRECISION"))
             conn.execute(text(
                 "ALTER TABLE job_metadata ADD COLUMN IF NOT EXISTS output_subdir TEXT"
             ))

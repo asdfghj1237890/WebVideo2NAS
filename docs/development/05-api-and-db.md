@@ -102,6 +102,8 @@ finalize_started_at TIMESTAMP                      -- v3.0+: browser-side 進 fi
 
 `duration` vs `actual_duration` 的區別在 [ch 04 §3.5](./04-worker-pipeline.md#35-step-4-probe-duration--suspect-heuristic) 跟 [ch 08](./08-bug-case-studies.md)。
 
+`download_bytes BIGINT` 與 `download_seconds DOUBLE PRECISION` 是可空的 NAS-direct 網路傳輸摘要，由 API／worker 的 `_ensure_schema()` 冪等新增，不修改 `init-db.sql`。HLS、native DASH 與 MP4/MOV 的實際 response body（含重試）會計數；planning、local concat/mux 與軌道間等待不計入 download phase。
+
 ### 3.3 `config`（key/value）
 
 ```sql
@@ -232,6 +234,12 @@ GET /api/jobs?limit=50&status=downloading
 ```
 
 [main.py:425](../../video-downloader/docker/api/main.py:425) 直接 LEFT JOIN job_metadata，吐 `JobResponse` 陣列。
+
+List 與 detail 回傳可空的 `speed`（MB/s，與既有 UI 相同的 binary 換算）、`download_bytes`、`download_seconds`。只在 NAS-direct `downloading` 顯示即時速率；完成後用 bytes/time 算平均，`file_size` 仍是實際輸出大小，不估算未知 manifest 總量。
+
+下載執行緒只累加 bytes。每個下載階段由背景執行緒每秒取樣一次，以 15 秒的移動窗口計算速度，避免慢速串流在區塊之間反覆跳到 0。若長時間未收到資料，窗口內的速率會降到 0。階段結束或失敗時會移除 Redis sample，因此組裝、探測及軌道交接時不再顯示即時速度。發布者異常中止時，sample 最多保留 6 秒。
+
+API 透過 thread offload 讀取速度，缺少、格式錯誤或 Redis 故障時回 null。記錄速度專用的 Redis 連線與讀取逾時最多 0.25 秒（也尊重更小的 `REDIS_SOCKET_TIMEOUT_SECONDS`），且不重試。
 
 `limit` 預設 50，sidepanel 通常傳 20。`status` 是 optional filter。
 

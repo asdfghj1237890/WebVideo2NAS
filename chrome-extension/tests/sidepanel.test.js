@@ -653,3 +653,30 @@ describe('sidepanel.js helper functions', () => {
     expect(fill.style.background).toBe('var(--accent)');
   });
 });
+
+describe('custom NAS-direct transfer display', () => {
+  it('shows live speed, final size and completed average with accurate units', () => {
+    const ctx = loadLocalizedSidepanel('en');
+    expect(ctx.nasTransferText({status:'downloading', speed:2.5})).toBe('Download speed: 2.50 MB/s');
+    expect(ctx.nasTransferText({status:'completed', file_size:1073741824, download_bytes:10485760, download_seconds:2})).toBe('Average speed: 5.00 MB/s · Total file size: 1.00 GiB');
+    expect(ctx.nasTransferText({status:'downloading',speed:0,file_size:0})).toBe('Download speed: 0.00 MB/s · Total file size: 0 B');
+    expect(ctx.nasTransferText({status:'downloading',speed:NaN,file_size:null})).toBe('');
+    expect(ctx.nasTransferText({mode:'browser',status:'downloading',speed:3,file_size:100})).toBe('');
+  });
+
+  it('adds late metrics on polling and removes live speed when merging', () => {
+    const ctx = loadLocalizedSidepanel('en');
+    const transfer = {textContent:'',hidden:true};
+    const el = {querySelector: selector => selector === '[data-nas-transfer]' ? transfer : null};
+    const job = {id:'nas-speed-test',title:'Video',status:'downloading',progress:10};
+    expect(ctx.getJobInnerHtml(job)).toContain('data-nas-transfer hidden');
+    ctx.updateJobElement(el,{...job,speed:1.25});
+    expect(transfer.hidden).toBe(false);
+    expect(transfer.textContent).toBe('Download speed: 1.25 MB/s');
+    ctx.updateJobElement(el,{...job,status:'merging',speed:1.25,file_size:2097152});
+    expect(transfer.textContent).toBe('Total file size: 2.00 MiB');
+    ctx.updateJobElement(el,job);
+    expect(transfer.hidden).toBe(true);
+    expect(transfer.textContent).toBe('');
+  });
+});
