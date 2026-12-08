@@ -4,6 +4,10 @@ Parse m3u8 playlists and extract segment information
 """
 
 import logging
+from contextlib import suppress
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from time import sleep
 from urllib.parse import urljoin, urlparse
 from typing import List, Dict, Optional
 import m3u8
@@ -27,9 +31,31 @@ MAX_M3U8_KEY_COMPARISON_WORK = 1_100_000
 MAX_M3U8_KEY_SEGMENT_PRODUCT = 1_000_000
 MAX_M3U8_MASTER_VARIANTS = 1024
 MAX_M3U8_MEDIA_RENDITIONS = 1024
+_MAX_PLAYLIST_RETRY_WAIT_SECONDS = 120
 _M3U8_LINE_BREAKS = frozenset(
     ("\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 )
+
+
+class PlaylistRateLimitError(RuntimeError):
+    """The playlist has exhausted its retry budget or needs a longer wait."""
+
+
+def _retry_after_seconds(header: str) -> float:
+    value = header.strip()
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        # More than three significant digits is already over the wait limit.
+        return int(digits or "0") if len(digits) <= 3 else float("inf")
+    if value:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=UTC)
+            return (date - datetime.now(UTC)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 0
 
 
 def _iter_m3u8_lines(text: str):
@@ -187,17 +213,10 @@ class M3U8Parser:
             )
         return iv
 
-    def fetch_playlist(self) -> str:
-        """Fetch m3u8 playlist content with early validation"""
-        response = None
-        try:
-            logger.info(f"Fetching playlist: {self.url}")
-
-            # guarded_get re-validates the host on every redirect hop when the
-            # SSRF guard is enabled (a master playlist and its variant URLs come
-            # from untrusted manifest text). Stream into a hard ceiling so a
-            # chunked response cannot allocate an unbounded body before the
-            # parser gets a chance to enforce its limit.
+    def _get_playlist_with_backoff(self):
+        # The last attempt has no follow-up. Each request uses the usual
+        # redirect validation and host slots.
+        for fallback in (5, 15, None):
             response = guarded_get(
                 self.session,
                 self.url,
@@ -208,6 +227,33 @@ class M3U8Parser:
                 request_slot=self.request_slot,
                 headers_for_url=self.headers_for_url,
             )
+            if response.status_code != 429:
+                return response
+
+            retry_after = response.headers.get("Retry-After", "")
+            # Give the connection and the host slot back before sleeping.
+            with suppress(Exception):
+                response.close()
+            if fallback is None:
+                raise PlaylistRateLimitError(
+                    "HLS playlist returned HTTP 429 after three attempts. Retry later."
+                )
+            delay = max(fallback, _retry_after_seconds(retry_after))
+            if delay > _MAX_PLAYLIST_RETRY_WAIT_SECONDS:
+                raise PlaylistRateLimitError(
+                    "HLS playlist returned HTTP 429. Retry-After exceeds the "
+                    f"{_MAX_PLAYLIST_RETRY_WAIT_SECONDS}-second wait limit. Retry later."
+                )
+            logger.warning("HLS playlist returned HTTP 429; retrying in %.1f seconds", delay)
+            sleep(delay)
+
+    def fetch_playlist(self) -> str:
+        """Fetch m3u8 playlist content with early validation"""
+        response = None
+        try:
+            logger.info(f"Fetching playlist: {self.url}")
+            # Stream into a hard ceiling, including for chunked responses.
+            response = self._get_playlist_with_backoff()
             response.raise_for_status()
 
             response_url = getattr(response, 'url', None)

@@ -26,6 +26,7 @@ from contextlib import contextmanager
 
 from job_strategy import JobKind, classify_job_kind
 from host_throttle import HostThrottleCancelled
+from shared.parsers.m3u8 import PlaylistRateLimitError
 from shared.security import is_ip_public as _shared_is_ip_public
 from shared.security import guarded_get
 from shared.security import has_unambiguous_host
@@ -3107,16 +3108,19 @@ class DownloadWorker:
                 "no retry"
             )
             return
-        # Typed deterministic manifest errors take precedence over legacy
-        # substring classification. Parser messages can contain attacker-
-        # controlled identifiers, so text such as "cancelled by user" inside a
-        # Representation id must not leave the row stuck in downloading.
+        # Handle typed manifest errors before legacy substring checks so
+        # parser text can't be mistaken for a cancellation. A rate-limited
+        # playlist already used its own retry budget.
         if isinstance(
             error,
-            (NonRetryableManifestError, NonRetryableMediaResourceError),
+            (
+                NonRetryableManifestError,
+                NonRetryableMediaResourceError,
+                PlaylistRateLimitError,
+            ),
         ):
             logger.warning(
-                f"Job {job_id} failed with non-retryable manifest error: "
+                f"Job {job_id} failed without requeueing: "
                 f"{error_str[:120]}"
             )
             self.update_job_status(

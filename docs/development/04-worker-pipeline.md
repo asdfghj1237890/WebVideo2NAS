@@ -73,6 +73,10 @@ m3u8_parser.py        downloader.py         worker.py    ffmpeg_wrapper.py
 3. 如果是 master playlist → 挑 bandwidth 最高的 variant，遞迴 parse
 4. 如果是 media playlist → 拉每個 segment 的 `(url, duration, sequence_number, key_info)`
 
+playlist 遇到 HTTP 429 時最多請求三次。第一次和第二次重試分別等 5 秒和 15 秒，也會遵守 `Retry-After`
+要求的更長等待時間（秒數或 HTTP 日期）。等待前先釋放連線和 host throttle 槽位。要求等待超過 120 秒
+或第三次仍收到 429 時，worker 會回報限流錯誤，避免立刻將同一個 job 放回佇列。
+
 `key_info` per segment **重要**：每段可能有自己的 `#EXT-X-KEY`（雖然絕大多數是整支 playlist 共用一個 key）。HLS spec 允許 mid-playlist 換 key — 我們的 parser 已經正確 capture per-segment key（見 [m3u8_parser.py:222-254](../../video-downloader/docker/worker/m3u8_parser.py:222)）。
 
 return 的 dict 結構：

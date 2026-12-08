@@ -117,6 +117,117 @@ def test_fetch_playlist_stream_cap_rejects_chunked_body_and_closes(monkeypatch):
     assert resp.closed is True
 
 
+@pytest.mark.parametrize("retry_after, expected_waits", [
+    ("", [5, 15]),
+    ("25", [25, 15]),
+])
+def test_playlist_429_releases_host_slot_before_backoff(monkeypatch, retry_after, expected_waits):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    rejected = [
+        _FakeResponse(content=b"", status_code=429, headers={"Retry-After": retry_after}),
+        _FakeResponse(content=b"", status_code=429, headers={"Retry-After": "invalid"}),
+    ]
+    success = _FakeResponse(content=b"#EXTM3U\n")
+    session = Mock()
+    session.get.side_effect = [*rejected, success]
+    active_slots = set()
+    waits = []
+
+    @contextmanager
+    def request_slot(url):
+        assert url not in active_slots
+        active_slots.add(url)
+        try:
+            yield
+        finally:
+            active_slots.remove(url)
+
+    def wait(delay):
+        assert not active_slots
+        assert rejected[len(waits)].closed
+        waits.append(delay)
+
+    monkeypatch.setattr(shared_m3u8, "sleep", wait)
+    parser = M3U8Parser(
+        "https://example.com/playlist.m3u8", session=session, request_slot=request_slot,
+    )
+    assert parser.fetch_playlist() == "#EXTM3U\n"
+    assert waits == expected_waits
+    assert session.get.call_count == 3
+    assert not active_slots
+    assert success.closed
+
+
+def test_playlist_retry_after_accepts_http_date(monkeypatch):
+    from datetime import datetime
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(shared_m3u8, "datetime", FixedDateTime)
+    assert shared_m3u8._retry_after_seconds("Thu, 01 Jan 2026 00:00:45 GMT") == 45
+
+
+def test_other_playlist_http_errors_keep_their_existing_behavior(monkeypatch):
+    from unittest.mock import Mock
+
+    wait = Mock()
+    monkeypatch.setattr(shared_m3u8, "sleep", wait)
+    response = _FakeResponse(content=b"", status_code=403)
+    session = _FakeSession(response)
+    parser = M3U8Parser("https://example.com/playlist.m3u8", session=session)
+
+    with pytest.raises(RuntimeError, match="^HTTP 403$"):
+        parser.fetch_playlist()
+
+    assert len(session.calls) == 1
+    assert response.closed
+    wait.assert_not_called()
+
+
+@pytest.mark.parametrize("retry_after, expected_waits, message", [
+    ("", [5, 15], "after three attempts"),
+    ("121", [], "exceeds the 120-second wait limit"),
+    ("9" * 5000, [], "exceeds the 120-second wait limit"),
+], ids=["retry-budget", "long-cooldown", "oversized-cooldown"])
+def test_worker_does_not_requeue_rate_limited_playlist(monkeypatch, retry_after, expected_waits, message):
+    from unittest.mock import MagicMock
+    import ssl_adapter
+    import worker as worker_mod
+
+    waits = []
+    monkeypatch.setattr(shared_m3u8, "sleep", waits.append)
+    monkeypatch.setattr(worker_mod, "SSRF_GUARD_ENABLED", False)
+    monkeypatch.setattr(worker_mod, "MAX_RETRY_ATTEMPTS", 3)
+    response = _FakeResponse(
+        content=b"", status_code=429, headers={"Retry-After": retry_after},
+    )
+    session = _FakeSession(response)
+    monkeypatch.setattr(ssl_adapter, "create_impersonated_session", lambda: session)
+    queue = MagicMock()
+    monkeypatch.setattr(worker_mod, "redis_client", queue)
+    worker = worker_mod.DownloadWorker.__new__(worker_mod.DownloadWorker)
+    worker.db = MagicMock()
+    worker.update_job_status = MagicMock()
+    worker.is_job_cancelled = MagicMock(return_value=False)
+
+    worker._process_m3u8_download(
+        "job-hls-429",
+        {"url": "https://example.com/playlist.m3u8", "headers": {}},
+    )
+
+    assert waits == expected_waits
+    assert len(session.calls) == len(expected_waits) + 1
+    assert response.closed
+    assert worker.update_job_status.call_args.args == ("job-hls-429", "failed")
+    assert message in worker.update_job_status.call_args.kwargs["error_message"]
+    queue.rpush.assert_not_called()
+
+
 def test_worker_classifies_chunked_playlist_cap_as_nonretryable(monkeypatch):
     from unittest.mock import MagicMock
     import ssl_adapter
