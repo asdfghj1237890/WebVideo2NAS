@@ -511,7 +511,7 @@ function enrichWithThumbnails(rows, tabId) {
     }
 
     // --- duration / live ---
-    const meta = videoMetaByUrl[row.url];
+    const meta = knownVideoMeta(tabId, row.url);
     if (meta) {
       if (meta.isLive) next = { ...next, isLive: true };
       else if (meta.duration != null) next = { ...next, duration: meta.duration };
@@ -541,41 +541,88 @@ function parseISO8601Duration(s) {
   return (parseFloat(m[1] || 0) * 3600) + (parseFloat(m[2] || 0) * 60) + parseFloat(m[3] || 0);
 }
 
+// Display facts from one HLS playlist text: a master's variant URIs (at most
+// 16, in order), or a media playlist's #EXTINF total. A media playlist without
+// #EXT-X-ENDLIST is live. Linear in the text; it never splits it into lines.
+function summarizeM3u8(text) {
+  if (typeof text !== 'string') return null;
+  if (/^#EXT-X-STREAM-INF/m.test(text)) {
+    const variants = [];
+    for (const m of text.matchAll(/^#EXT-X-STREAM-INF[^\r\n]*\r?\n([^\r\n]*)/gm)) {
+      const uri = m[1].trim();
+      if (uri && !uri.startsWith('#')) variants.push(uri);
+      if (variants.length >= 16) break;
+    }
+    return { variants };
+  }
+  if (!/^#EXT-X-ENDLIST/m.test(text)) return { duration: null, isLive: true };
+  let total = 0;
+  for (const m of text.matchAll(/^#EXTINF:([0-9]+(?:\.[0-9]+)?)/gm)) total += parseFloat(m[1]);
+  return Number.isFinite(total) && total > 0 ? { duration: total, isLive: false } : null;
+}
+
 async function probeM3u8(url, depth) {
   if (depth > 1) return null;
   let res;
   try { res = await fetch(url, { credentials: 'omit', cache: 'no-store' }); }
   catch (_) { return null; }
   if (!res.ok) return null;
-  const text = await res.text();
-  const lines = text.split(/\r?\n/);
-
-  // Master playlist? — descend into the first variant.
-  const streamIdx = lines.findIndex(l => l.startsWith('#EXT-X-STREAM-INF'));
-  if (streamIdx >= 0) {
-    let pick = null;
-    for (let i = streamIdx; i < lines.length - 1; i++) {
-      if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
-        pick = (lines[i + 1] || '').trim();
-        if (pick && !pick.startsWith('#')) break;
-      }
-    }
-    if (!pick) return null;
+  const meta = summarizeM3u8(await res.text());
+  // Master playlist — descend into the first variant.
+  if (meta && meta.variants) {
+    if (!meta.variants.length) return null;
     let absolute;
-    try { absolute = new URL(pick, url).href; } catch (_) { return null; }
+    try { absolute = new URL(meta.variants[0], url).href; } catch (_) { return null; }
     return probeM3u8(absolute, depth + 1);
   }
+  return meta;
+}
 
-  // Media playlist — sum #EXTINF; require ENDLIST for VOD, otherwise treat as live.
-  const hasEndlist = lines.some(l => l.startsWith('#EXT-X-ENDLIST'));
-  let total = 0;
-  for (const line of lines) {
-    const m = /^#EXTINF:([0-9]+(?:\.[0-9]+)?)/.exec(line);
-    if (m) total += parseFloat(m[1]);
+// The panel's lengths come from probeVideoMeta(), which fetches the playlist
+// again from the extension. Some CDNs refuse that request (it carries the
+// extension's Origin), so their rows showed no length. A ticketed body the
+// page itself fetched carries the same facts, but they are the page's claims:
+// they stay with that tab's rows, never replace a probed value, and are
+// dropped with the tab's rows.
+const pageVideoMetaByTab = new Map();
+const PAGE_VIDEO_META_MAX_PER_TAB = 256;
+
+function knownVideoMeta(tabId, url) {
+  const meta = videoMetaByUrl[url];
+  if (meta && (meta.isLive || meta.duration != null)) return meta;
+  return pageVideoMetaByTab.get(tabId)?.get(url) || null;
+}
+
+function rememberPageManifestMeta(tabId, urls, text) {
+  const rowsByKey = hlsRowsByTab.get(tabId);
+  if (!rowsByKey) return;
+  if (!pageVideoMetaByTab.has(tabId)) pageVideoMetaByTab.set(tabId, new Map());
+  const pageMeta = pageVideoMetaByTab.get(tabId);
+  let changed = false;
+  const remember = (url, meta) => {
+    pageMeta.delete(url);
+    pageMeta.set(url, { duration: meta.duration, isLive: !!meta.isLive });
+    while (pageMeta.size > PAGE_VIDEO_META_MAX_PER_TAB) pageMeta.delete(pageMeta.keys().next().value);
+    changed = true;
+  };
+  const summary = summarizeM3u8(text);
+  if (summary && !summary.variants) {
+    for (const url of urls) {
+      const row = typeof url === 'string' ? rowsByKey.get(hlsRowKey(url)) : null;
+      if (row && !knownVideoMeta(tabId, row.url)) remember(row.url, summary);
+    }
   }
-  if (!hasEndlist) return { duration: null, isLive: true };
-  if (total <= 0) return null;
-  return { duration: total, isLive: false };
+  // A master has no length of its own; it takes the first known one among the
+  // playlists it lists. Its body can arrive before or after theirs.
+  for (const row of rowsByKey.values()) {
+    if (knownVideoMeta(tabId, row.url)) continue;
+    for (const child of hlsPlaybackTracker.childrenOf(tabId, row.url)) {
+      const childRow = rowsByKey.get(child);
+      const childMeta = childRow && knownVideoMeta(tabId, childRow.url);
+      if (childMeta) { remember(row.url, childMeta); break; }
+    }
+  }
+  if (changed) notifyDetectedUrlsUpdated(tabId);
 }
 
 async function probeMpd(url) {
@@ -1671,6 +1718,7 @@ function updateBadge(tabId) {
 chrome.tabs.onRemoved.addListener((tabId) => {
   hlsPlaybackTracker.forgetTab(tabId);
   hlsRowsByTab.delete(tabId);
+  pageVideoMetaByTab.delete(tabId);
   delete currentTabUrls[tabId];
   delete currentTabUrlKeys[tabId];
   delete deepHitsByTab[tabId];
@@ -1685,6 +1733,7 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId === 0) { // Only for main frame
     hlsPlaybackTracker.clearTab(details.tabId);
     hlsRowsByTab.delete(details.tabId);
+    pageVideoMetaByTab.delete(details.tabId);
     // Clear URLs for this tab on navigation/reload
     currentTabUrls[details.tabId] = [];
     currentTabUrlKeys[details.tabId] = new Set();
@@ -2712,6 +2761,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       )
     ) {
       applyObservedHlsPlayback(tabId);
+      rememberPageManifestMeta(tabId, [url, request.requestedUrl], request.manifestText);
     }
     sendResponse({ success: true });
     return;
@@ -2910,6 +2960,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (tabs[0]) {
         currentTabUrls[tabs[0].id] = [];
         hlsRowsByTab.delete(tabs[0].id);
+        pageVideoMetaByTab.delete(tabs[0].id);
         updateBadge(tabs[0].id);
       }
     });

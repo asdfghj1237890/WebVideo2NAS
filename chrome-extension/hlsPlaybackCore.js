@@ -453,6 +453,13 @@
         const s = state(tabId);
         return !!s && s.mediaOwners.has(key(url));
       },
+      // The playlists a master lists, for display only: a master has no
+      // length of its own, so the side panel shows its variants'.
+      childrenOf(tabId,url) {
+        const s = state(tabId);
+        const row = s && s.manifests.get(canonical(s,url));
+        return row ? [...row.children] : [];
+      },
       usage(tabId) {
         const s = tabs.get(tabId);
         let refs = 0, chars = 0;

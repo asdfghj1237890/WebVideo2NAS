@@ -116,6 +116,8 @@ let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 
 每個 frame 每秒最多提供 4 份 HLS body，UTF-8 大小最多 2 MiB；超額仍傳 URL。Content script 先只送 URL 並表示有 body，background 依每分頁額度（一次最多 8 份，之後每秒 2 份，所有 frame 共用，導覽不會重置）回一張一次性號碼牌，限同一 frame、同一 URL、10 秒內使用；拿到號碼牌才送 body，所以超額的 body 不會傳進 service worker，URL 偵測照常。分析最多 10,000 個引用，解析後的 URL 展開、URL 解析次數與字元數、行數也有上限；直播清單超過時從尾端取最新的一段，並保留前段宣告的初始化區段。已存的引用不會因為新的 body 重新解析。
 
+側欄的時長原本只靠 background 再抓一次播放清單（`probeVideoMeta`），有些 CDN 會拒絕這個帶 extension Origin 的請求，偵測列就沒有時長。拿到號碼牌的 body 也拿來補時長：media playlist 取 `#EXTINF` 總和，沒有 `#EXT-X-ENDLIST` 視為直播；master 沒有自己的時長，取它列出的子清單中第一個已知的值，兩者的 body 先到後到都可以。這是頁面的說法，所以只存在該分頁、不覆蓋 background 自己抓到的值，每分頁最多 256 筆，導覽與關閉分頁時清除。
+
 ### 2.4 inject.js — fetch/XHR interceptor in MAIN world
 
 注入到頁面的 MAIN world（跟頁面 JS 同 context），patch `window.fetch` 跟 `XMLHttpRequest.prototype.open/send`。

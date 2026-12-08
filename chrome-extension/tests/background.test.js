@@ -139,6 +139,94 @@ describe('background.js pure helpers', () => {
     const tickets = Array.from({ length: 9 }, offer);
     expect(tickets.filter((t) => typeof t === 'string')).toHaveLength(7);
   });
+  function postPlaylist(chrome, tabId, url, manifestText) {
+    const send = (message) => {
+      let answer;
+      for (const listener of chrome.runtime.__onMessageListeners) {
+        listener(message, { tab: { id: tabId }, frameId: 0 }, (a) => { answer = a; });
+      }
+      return answer;
+    };
+    const { bodyTicket } = send({ action: 'manifestDetected', url, format: 'm3u8', bodyOffered: true });
+    send({ action: 'manifestBody', url, ticket: bodyTicket, manifestText });
+  }
+  function panelRows(ctx, tabId) {
+    return ctx.enrichWithThumbnails(ctx.__eval(`currentTabUrls[${tabId}]`), tabId);
+  }
+  it('fills lengths from ticketed page bodies when the extension cannot fetch the playlist', async () => {
+    const chrome = makeChromeStub();
+    // Some CDNs refuse the extension's own request (it carries its Origin).
+    const ctx = loadScriptIntoContext('background.js', { chrome, fetch: async () => ({ ok: false, status: 403 }) });
+    const lengths = (tabId) => Object.fromEntries(
+      panelRows(ctx, tabId).map((row) => [row.url.split('/').pop(), row.duration ?? null]),
+    );
+    const masterText = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n1080p/chunklist.m3u8\n';
+    const mediaText = '#EXTM3U\n#EXTINF:6.0,\na.ts\n#EXTINF:1.5,\nb.ts\n#EXT-X-ENDLIST\n';
+    // A master's body can arrive before or after its variant's.
+    for (const [tabId, order] of [[11, ['master', 'media']], [12, ['media', 'master']]]) {
+      const urls = {
+        master: `https://cdn.example/${tabId}/playlist.m3u8`,
+        media: `https://cdn.example/${tabId}/1080p/chunklist.m3u8`,
+      };
+      for (const url of Object.values(urls)) {
+        ctx.registerDetectedUrl({ tabId, url });
+        await ctx.probeVideoMeta({ url, detectedFormat: 'm3u8' }, tabId);
+      }
+      expect(lengths(tabId)).toEqual({ 'playlist.m3u8': null, 'chunklist.m3u8': null });
+      for (const which of order) postPlaylist(chrome, tabId, urls[which], which === 'master' ? masterText : mediaText);
+      expect(lengths(tabId)).toEqual({ 'playlist.m3u8': 7.5, 'chunklist.m3u8': 7.5 });
+    }
+  });
+  it('keeps probed lengths and keeps page-posted lengths in their own tab', async () => {
+    const chrome = makeChromeStub(); let onNavigation;
+    chrome.webNavigation.onCommitted.addListener = (fn) => { onNavigation = fn; };
+    const probed = 'https://cdn.example/probed.m3u8';
+    const shared = 'https://cdn.example/shared.m3u8';
+    const live = 'https://cdn.example/live.m3u8';
+    const ctx = loadScriptIntoContext('background.js', {
+      chrome,
+      fetch: async (url) => (String(url) === probed
+        ? { ok: true, text: async () => '#EXTM3U\n#EXTINF:100,\na.ts\n#EXT-X-ENDLIST\n' }
+        : { ok: false, status: 403 }),
+    });
+    for (const [tabId, url] of [[13, probed], [13, shared], [13, live], [14, shared]]) {
+      ctx.registerDetectedUrl({ tabId, url });
+      await ctx.probeVideoMeta({ url, detectedFormat: 'm3u8' }, tabId);
+    }
+    const sevenSeconds = '#EXTM3U\n#EXTINF:7,\na.ts\n#EXT-X-ENDLIST\n';
+    postPlaylist(chrome, 13, probed, sevenSeconds);
+    postPlaylist(chrome, 13, shared, sevenSeconds);
+    postPlaylist(chrome, 13, live, '#EXTM3U\n#EXTINF:4,\na.ts\n');
+    const row = (tabId, url) => panelRows(ctx, tabId).find((r) => r.url === url);
+    expect(row(13, probed).duration).toBe(100);
+    expect(row(13, shared).duration).toBe(7);
+    expect(row(13, live).isLive).toBe(true);
+    expect(row(14, shared).duration).toBeUndefined();
+    // Navigating the tab drops its page-posted lengths with its rows.
+    onNavigation({ tabId: 13, frameId: 0 });
+    ctx.registerDetectedUrl({ tabId: 13, url: shared });
+    expect(row(13, shared).duration).toBeUndefined();
+  });
+  it('probes an HLS master through its first listed variant', async () => {
+    const master = 'https://cdn.example/master.m3u8';
+    const fetched = [];
+    const ctx = loadScriptIntoContext('background.js', {
+      chrome: makeChromeStub(),
+      fetch: async (url) => {
+        fetched.push(String(url));
+        return {
+          ok: true,
+          text: async () => (String(url) === master
+            ? '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n#not-a-uri\n#EXT-X-STREAM-INF:BANDWIDTH=2\r\nhi/index.m3u8\r\n'
+            : '#EXTM3U\r\n#EXTINF:10.5,\r\na.ts\r\n#EXTINF:2,\r\nb.ts\r\n#EXT-X-ENDLIST\r\n'),
+        };
+      },
+    });
+    ctx.registerDetectedUrl({ tabId: 15, url: master });
+    await ctx.probeVideoMeta({ url: master, detectedFormat: 'm3u8' }, 15);
+    expect(fetched).toEqual([master, 'https://cdn.example/hi/index.m3u8']);
+    expect(panelRows(ctx, 15)[0].duration).toBe(12.5);
+  });
   it('isCandidateVideoUrl accepts m3u8/mpd/mp4/mov and rejects obvious non-video', () => {
     const ctx = loadScriptIntoContext('background.js', {
       chrome: makeChromeStub(),
