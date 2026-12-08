@@ -655,6 +655,17 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   background: oklch(58% 0.14 155 / 0.08);
   box-shadow: 0 0 14px -2px oklch(58% 0.14 155 / 0.40);
 }
+/* Short clips (bumpers, adverts) on a page with a long video: dimmed and
+   listed last, but full strength again once the user points at or picks one. */
+.tile.short-clip {
+  opacity: 0.55;
+}
+.tile.short-clip:hover,
+.tile.short-clip:focus-within,
+.tile.short-clip.selected,
+.tile.short-clip.sent {
+  opacity: 1;
+}
 .tile.sent .send-btn {
   background: var(--accent);
   color: var(--bg0);

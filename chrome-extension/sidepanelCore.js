@@ -235,6 +235,21 @@
     return reconciled === true ? 'apply' : 'report';
   }
 
+  // A clip under a minute on a page that also has a video of five minutes or
+  // more is usually a bumper or an advert. Lengths can come from the page, so
+  // this only moves such clips last and labels them; it never hides a row.
+  // Live rows and rows without a known length are never short clips.
+  const SHORT_CLIP_MAX_SECONDS = 60;
+  const LONG_VIDEO_MIN_SECONDS = 300;
+  function shortClipUrls(rows) {
+    const lengths = (Array.isArray(rows) ? rows : [])
+      .filter((row) => row && !row.isLive)
+      .map((row) => ({ url: row.url, seconds: Number(row.duration) }))
+      .filter((row) => Number.isFinite(row.seconds) && row.seconds > 0);
+    if (!lengths.some((row) => row.seconds >= LONG_VIDEO_MIN_SECONDS)) return new Set();
+    return new Set(lengths.filter((row) => row.seconds < SHORT_CLIP_MAX_SECONDS).map((row) => row.url));
+  }
+
   root.WV2NSidepanelCore = Object.freeze({
     parseTrustedCdnSuffixesInput,
     deriveTrustedCdnSuffix,
@@ -242,6 +257,7 @@
     extractQualitiesFromUrl,
     getMaxQualityNumber,
     formatDuration,
+    shortClipUrls,
     escapeHtml,
     containsIpAddress,
     nasTarget,

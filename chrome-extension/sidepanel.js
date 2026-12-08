@@ -1047,13 +1047,14 @@ function setupEventListeners() {
     bulkSelectBtn.addEventListener('click', () => {
       const items = visibleDetectedUrls();
       if (items.length === 0) return;
-      const allSelected = items.every(it => selected.has(it.url));
+      const targets = bulkSelectTargets(items);
+      const allSelected = targets.every(it => selected.has(it.url));
       if (allSelected) {
         // Deselect all visible
         for (const it of items) selected.delete(it.url);
       } else {
         // Select all visible
-        for (const it of items) selected.add(it.url);
+        for (const it of targets) selected.add(it.url);
       }
       // Re-render so per-tile checkboxes / selected state visually update
       renderDetectedUrls({ keepPulse: false });
@@ -1384,8 +1385,21 @@ function loadDetectedUrls() {
   });
 }
 
+// Select-all leaves short clips out when the page also has a long video; each
+// stays one tap away. A page of nothing but short clips selects them all.
+function bulkSelectTargets(items) {
+  const shortClips = sidepanelCore.shortClipUrls(detectedUrls);
+  const wanted = items.filter(it => !shortClips.has(it.url));
+  return wanted.length ? wanted : items;
+}
+
 function sortedDetectedUrls() {
+  // Short clips (bumpers, adverts) go last when the page has a long video.
+  const shortClips = sidepanelCore.shortClipUrls(detectedUrls);
   return detectedUrls.slice().sort((a, b) => {
+    const aShort = shortClips.has(a && a.url);
+    const bShort = shortClips.has(b && b.url);
+    if (aShort !== bShort) return aShort ? 1 : -1;
     const aQ = getDetectedQualityNumber(a);
     const bQ = getDetectedQualityNumber(b);
     if (aQ !== bQ) return bQ - aQ;
@@ -1684,17 +1698,22 @@ function renderDetectedUrls(opts) {
   // Build tile HTML
   const focusedTileUrl = document.activeElement?.classList?.contains('tile')
     ? document.activeElement.dataset.url : null;
+  const shortClips = sidepanelCore.shortClipUrls(detectedUrls);
   const html = visible.map((urlInfo, index) => {
     const url = urlInfo.url;
     const hasIp = containsIpAddress(url);
     const videoType = (urlInfo.detectedFormat || classifyVideoType(url)).toUpperCase();
     const isSel = selected.has(url);
     const isSent = sentUrls.has(url);
+    const isShortClip = shortClips.has(url);
     const newClass = isNew(url) ? ' pulse' : '';
     const selClass = isSel ? ' selected' : '';
     const sentClass = isSent ? ' sent' : '';
     const interactClass = isMany ? ' selectable' : '';
-    const title = deriveTitle(urlInfo, index) + (urlInfo.hlsSegmentHint ? ` · ${t('validation.fragment')}` : '');
+    const shortClass = isShortClip ? ' short-clip' : '';
+    const title = deriveTitle(urlInfo, index)
+      + (urlInfo.hlsSegmentHint ? ` · ${t('validation.fragment')}` : '')
+      + (isShortClip ? ` · ${t('url.shortClip')}` : '');
     const tone = thumbColorForUrl(url, urlInfo.detectedFormat);
     const top = topQualityLabel(urlInfo);
     // Two different facts, and they had been sharing one badge that said LIVE.
@@ -1743,7 +1762,7 @@ function renderDetectedUrls(opts) {
       trustHostLower, settings && settings.trustedCdnSuffixes,
     );
     return `
-      <div class="tile${newClass}${selClass}${sentClass}${interactClass}${playFirstClass}"
+      <div class="tile${newClass}${selClass}${sentClass}${interactClass}${playFirstClass}${shortClass}"
            ${isMany ? `tabindex="0" role="checkbox" aria-checked="${isSel}" aria-label="${escapeHtml(title)}"` : ''}
            data-url="${escapeHtml(url)}"
            data-page="${escapeHtml(urlInfo.pageUrl || '')}"

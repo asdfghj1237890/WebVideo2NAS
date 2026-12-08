@@ -97,7 +97,7 @@ let avPendingTabs = {};            // AV-task pipeline 開的 helper tabs
 1. **`loadDetectedUrls()`**：透過 `getDetectedUrls` 訊息問 background 拿目前 active tab 的 URL list，render 成 tile grid
 2. **`sendToNAS(url, pageUrl)`**：用 `sendMessageWithRetry` 把 download request 送給 background（背後再 forward 給 NAS API）
 3. **`loadRecentJobs()`**：每 2 秒 GET `/api/jobs?limit=20` 重 render
-4. **bulk select / quality filter / sort 切換** — quality 以結構化 `qualityHeight` 為準；只要清單同時有兩種已知解析度就顯示 filter，不再要求偵測數量大於 6
+4. **bulk select / quality filter / sort 切換** — quality 以結構化 `qualityHeight` 為準；只要清單同時有兩種已知解析度就顯示 filter，不再要求偵測數量大於 6。頁面同時有 5 分鐘以上的影片時，1 分鐘以下的短片（通常是片頭或廣告）排到最後、變淡並標「短片」，全選不會勾它們；直播與時長未知的項目不算。時長可能來自頁面，所以這只改排序與標示，不會隱藏任何項目（`sidepanelCore.shortClipUrls`）
 5. **monitor `chrome.tabs.onActivated`/`onUpdated`** — 切 tab 時重 load detected URLs
 
 完整 UI flow + state 變數說明在 [sidepanel.js 開頭註解](../../chrome-extension/sidepanel.js#L1-L24)。

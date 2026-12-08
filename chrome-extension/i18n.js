@@ -306,6 +306,7 @@
       "validation.label": "Validate unmatched playlists",
       "validation.help": "Read and validate the selected playlist in this browser before sending when playback is not recognized. CDN trust restrictions still apply. Resets when changing pages.",
       "validation.fragment": "Stream fragment (page hint)",
+      "url.shortClip": "Short clip",
 
     },
     'zh-TW': {
@@ -581,6 +582,7 @@
       "validation.label": "驗證未匹配的播放清單",
       "validation.help": "播放未被辨識時，先在此瀏覽器讀取並驗證選取的播放清單再傳送。仍套用 CDN 信任限制；切換頁面後重設。",
       "validation.fragment": "串流片段（網頁提示）",
+      "url.shortClip": "短片",
 
     },
     'zh-CN': {
@@ -803,6 +805,7 @@
       "validation.label": "验证未匹配的播放列表",
       "validation.help": "播放未被识别时，先在此浏览器读取并验证所选播放列表再发送。仍受 CDN 信任限制；切换页面后重置。",
       "validation.fragment": "流媒体片段（网页提示）",
+      "url.shortClip": "短片",
 
     },
     ja: {
@@ -996,6 +999,7 @@
       "validation.label": "未一致のプレイリストを検証",
       "validation.help": "再生が検出されない場合、選択したプレイリストをこのブラウザで読み込み検証してから送信します。CDN の信頼制限は維持され、ページ移動時にリセットされます。",
       "validation.fragment": "ストリーム断片（ページのヒント）",
+      "url.shortClip": "短いクリップ",
 
     },
     ko: {
@@ -1189,6 +1193,7 @@
       "validation.label": "일치하지 않는 재생목록 검증",
       "validation.help": "재생이 감지되지 않으면 선택한 재생목록을 이 브라우저에서 읽고 검증한 후 전송합니다. CDN 신뢰 제한은 유지되며 페이지 변경 시 초기화됩니다.",
       "validation.fragment": "스트림 조각 (페이지 힌트)",
+      "url.shortClip": "짧은 클립",
 
     },
     fr: {
@@ -1382,6 +1387,7 @@
       "validation.label": "Valider les listes de lecture non reconnues",
       "validation.help": "Si la lecture n’est pas reconnue, lire et valider la liste sélectionnée dans ce navigateur avant l’envoi. Les restrictions de confiance CDN restent actives. Réinitialisé au changement de page.",
       "validation.fragment": "Fragment de flux (indication de la page)",
+      "url.shortClip": "Extrait court",
 
     },
     es: {
@@ -1575,6 +1581,7 @@
       "validation.label": "Validar listas de reproducción no reconocidas",
       "validation.help": "Si no se detecta la reproducción, leer y validar la lista seleccionada en este navegador antes de enviarla. Se mantienen las restricciones de confianza del CDN. Se restablece al cambiar de página.",
       "validation.fragment": "Fragmento de transmisión (indicio de la página)",
+      "url.shortClip": "Clip corto",
 
     },
     pt: {
@@ -1768,6 +1775,7 @@
       "validation.label": "Validar listas de reprodução não reconhecidas",
       "validation.help": "Se a reprodução não for reconhecida, ler e validar a lista selecionada neste navegador antes do envio. As restrições de confiança do CDN continuam ativas. Redefinido ao mudar de página.",
       "validation.fragment": "Fragmento de transmissão (indício da página)",
+      "url.shortClip": "Clipe curto",
 
     }
   };
