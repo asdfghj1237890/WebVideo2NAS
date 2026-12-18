@@ -1122,6 +1122,38 @@ describe('background.js pure helpers', () => {
     expect(ambiguous).toBeNull();
   });
 
+  it('rejects other same-tab media even without an exact capture', () => {
+    const ctx = loadScriptIntoContext('background.js', { chrome: makeChromeStub() });
+    const stale = 'https://cdn.example/video.m3u8?id=1&token=abc';
+    ctx.__eval(`capturedHeaders = { "${stale}": { tabId: 42, headers: {}, timestamp: Date.now() } }`);
+    for (const target of ['video.m3u8?id=2', 'other.m3u8?id=1', 'video.m3u8?id=1&token=new']) {
+      expect(ctx.findBestCapturedEntry('https://cdn.example/' + target, '', 42)).toBeNull();
+    }
+  });
+
+  it('keeps the selected playlist when another same-tab video scores higher', () => {
+    const ctx = loadScriptIntoContext('background.js', { chrome: makeChromeStub() });
+    const selected = 'https://cdn.example/path/123.m3u8';
+    const other = 'https://cdn.example/path/456.m3u8?token=abc';
+    ctx.__eval(`capturedHeaders = {
+      "${other}": { tabId: 42, headers: { Cookie: 'test=1' }, timestamp: Date.now() },
+      "${selected}": { tabId: 42, headers: {}, timestamp: 1 }
+    }`);
+    expect(ctx.findBestCapturedEntry(selected, '', 42).url).toBe(selected);
+  });
+
+  it('allows a later signature only for the same resource, including query IDs', () => {
+    const ctx = loadScriptIntoContext('background.js', { chrome: makeChromeStub() });
+    const base = 'https://cdn.example/video.m3u8';
+    const fresh = base + '?v=1&token=new&exp=200&q=hd';
+    ctx.__eval(`capturedHeaders = { "${fresh}": { tabId: 42, headers: {}, timestamp: Date.now() } }`);
+    const match = query => ctx.findBestCapturedEntry(base + query, '', 42);
+    expect(match('?q=hd&v=1&token=old&exp=100').url).toBe(fresh);
+    expect(match('?q=hd&v=1&token=old&exp=300')).toBeNull();
+    expect(match('?q=hd&v=2')).toBeNull();
+    expect(match('?q=hd&v=1&v=2')).toBeNull();
+  });
+
   it('findBestCapturedEntry within one tab still re-keys clean URL → tokenized variant', () => {
     // Substitution's whole purpose: when the user clicks Send on the
     // detected clean URL, but the player actually fetched a tokenized
