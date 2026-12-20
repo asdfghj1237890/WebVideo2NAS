@@ -427,6 +427,16 @@ function _wv2nasRefreshSignedPlanUrls(plan, anchors) {
   return plan;
 }
 
+// One tab can play multiple videos. Keep every non-auth parameter
+// (including v and repeated keys) when comparing playlist identities.
+function manifestIdentity(url) {
+  const copy = new URL(url.href);
+  for (const key of _WV2NAS_SIGNED_AUTH_QUERY_KEYS) copy.searchParams.delete(key);
+  for (const key of _WV2NAS_SIGNED_EXP_QUERY_KEYS) copy.searchParams.delete(key);
+  copy.searchParams.sort();
+  return copy.href;
+}
+
 // Pick the best captured-headers entry to substitute in for `targetUrl`
 // when sending to NAS. The substitute lets us re-key from a "clean" URL the
 // user clicked to the tokenized URL the player actually fetched (with the
@@ -446,6 +456,9 @@ function findBestCapturedEntry(targetUrl, sourcePageUrl, sourceTabId) {
   const t = tryGetUrl(targetUrl);
   if (!t) return null;
 
+  const identity = manifestIdentity(t);
+  const signed = _wv2nasHasAnyQueryKey(t, _WV2NAS_SIGNED_AUTH_QUERY_KEYS);
+  const expiry = _wv2nasQueryNumber(t, _WV2NAS_SIGNED_EXP_QUERY_KEYS);
   let best = null;
   const hasSourceTab = (typeof sourceTabId === 'number' && sourceTabId >= 0);
 
@@ -471,6 +484,17 @@ function findBestCapturedEntry(targetUrl, sourcePageUrl, sourceTabId) {
     } else {
       if (!sourcePageUrl) continue;
       if (entry.initiator !== sourcePageUrl) continue;
+    }
+
+    if (k !== targetUrl) {
+      if (ku.origin !== t.origin || ku.pathname !== t.pathname) continue;
+      if (!_wv2nasHasAnyQueryKey(ku, _WV2NAS_SIGNED_AUTH_QUERY_KEYS)) continue;
+      if (manifestIdentity(ku) !== identity) continue;
+      // Never trade an already signed selection for an unproven refresh.
+      if (signed || expiry != null) {
+        const nextExpiry = _wv2nasQueryNumber(ku, _WV2NAS_SIGNED_EXP_QUERY_KEYS);
+        if (expiry == null || nextExpiry == null || nextExpiry <= expiry) continue;
+      }
     }
 
     let score = 10; // anchor (same-tab or same-page confirmed by hard filter)
@@ -2327,10 +2351,6 @@ async function sendToNAS(url, pageTitle, pageUrl, sourceTabId, options = {}) {
     // Clean up title
     title = title.replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
     
-    // First, try to use captured headers for this exact URL.
-    // If not found (or if the user clicked an older detected URL), pick the best recent
-    // captured m3u8 request from the active tab. Many players request the *real* m3u8
-    // with expiring tokens or different bitrate paths, so exact matching is often too strict.
     let finalHeaders = {};
     let urlToSend = url;
 
@@ -2338,12 +2358,7 @@ async function sendToNAS(url, pageTitle, pageUrl, sourceTabId, options = {}) {
     const best = findBestCapturedEntry(url, pageUrl, sourceTabId);
     const keepClickedDetectedSignedUrl = shouldKeepClickedDetectedSignedUrl(url, targetInfo, best);
 
-    // Use the best captured m3u8 when it's a strong match, even if we have
-    // an exact key hit. Exact matches are often "clean" URLs (no token)
-    // while the real player request contains query params. The same-tab
-    // hard filter inside findBestCapturedEntry guarantees `best` (when
-    // present) came from the source tab — no cross-origin or cross-tab
-    // substitution is possible at this point.
+    // Only same-resource signed variants can replace the clicked URL.
     const shouldUseBest =
       !!best &&
       !(targetInfo && targetInfo.directDash) &&
