@@ -11,6 +11,8 @@
 *.yaml text eol=lf
 *.md text eol=lf
 *.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
 
 # Docker files
 Dockerfile text eol=lf

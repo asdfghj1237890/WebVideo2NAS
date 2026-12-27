@@ -318,6 +318,7 @@ For first-run / install issues see the [Common issues table](#common-issues) at 
 - `http://YOUR_NAS_IP:52052` — use the LAN IP, not `localhost`
 - `docker compose ps` — confirm `video_api` is `Up` and `(healthy)`
 - Synology / Linux firewall blocking 52052?
+- If the API publishes on specific LAN addresses and lost its Compose network after a reboot, see [Recover the API after a late network start](video-downloader/ops/README.md).
 
 ### Download fails
 - `docker compose logs -f worker` — failure reason is usually one error line
