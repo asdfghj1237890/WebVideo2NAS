@@ -155,6 +155,7 @@ Browser-side header rules 以 literal URL 目錄前綴與 extension initiator �
 - 用瀏覽器或命令測試 health：
   - `http://YOUR_NAS_IP:52052/api/health`
 - 確認防火牆允許 52052（Synology：DSM 防火牆規則）
+- 若 API 綁定特定區域網路 IP，重開機後失去 Compose 網路連線，可參考[網路延遲啟動時如何復原 API](video-downloader/ops/README.md)。
 
 ### Synology 寫不進下載資料夾（權限）
 - 回到 DSM 檢查下載資料夾權限（你執行 Project 的帳號要可寫入）

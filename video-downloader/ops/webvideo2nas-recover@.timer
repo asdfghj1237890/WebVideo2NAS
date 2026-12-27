@@ -1,0 +1,10 @@
+[Unit]
+Description=Check WebVideo2NAS API connectivity after boot and network changes (%i)
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Check WebVideo2NAS API network for Compose project %i
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/test -S /var/run/docker.sock
+ExecStart=/usr/bin/python3 -I /usr/local/lib/webvideo2nas/recover_api_network.py --project %i --apply
+TimeoutStartSec=75s
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
