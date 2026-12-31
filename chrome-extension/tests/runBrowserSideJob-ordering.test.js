@@ -1319,3 +1319,69 @@ describe('runBrowserSideJob: a full DNR quota names the limit', () => {
     await expect(noList.runBrowserSideJob(job())).rejects.toThrow(/^Invalid rule\.$/);
   });
 });
+
+it('passes in-memory HLS to NAS init once and uses the returned plan for the browser transfer', async () => {
+  const order = [];
+  const chrome = makeChromeStub(order);
+  const listeners = new Set();
+  chrome.runtime.onMessage.addListener = listener => listeners.add(listener);
+  chrome.runtime.onMessage.removeListener = listener => listeners.delete(listener);
+  const pageUrl = 'https://page.example/watch?exp=300&token=page';
+  const resource = 'https://media.page.example/1.ts?exp=100&token=media';
+  const text = '#EXTM3U\n#EXTINF:4,\n' + resource + '\n#EXT-X-ENDLIST';
+  const plan = {
+    source_url: pageUrl,
+    container: 'hls',
+    total_segments: 1,
+    tracks: { video: { segments: [{ url: resource, seq: 0 }] } },
+  };
+  const init = vi.fn(async () => ({ ok: true, json: async () => ({ job_id: 'job1', plan }) }));
+  const transfers = [];
+  chrome.runtime.sendMessage = async msg => {
+    if (msg.type === 'START_BROWSER_JOB') {
+      transfers.push(msg.payload);
+      for (const listener of listeners)
+        listener(
+          {
+            type: 'BROWSER_JOB_DONE',
+            target: 'service-worker',
+            payload: {
+              jobId: msg.payload.jobId,
+              nasScope: msg.payload.nasScope,
+              summary: { totalSegments: 1 },
+            },
+          },
+          {},
+          () => {},
+        );
+      return { ok: true };
+    }
+  };
+  const ctx = loadScriptIntoContext(BACKGROUND_SCRIPT, { chrome, fetch: init });
+  ctx.__eval(
+    '_ensureOffscreenDocument = async () => {}; storeJob = () => {}; userSettings.showNotifications=false;',
+  );
+  await ctx.runBrowserSideJob({
+    nasEndpoint: 'https://nas.example',
+    apiKey: 'test',
+    requestBody: {
+      url: pageUrl,
+      source_page: pageUrl,
+      headers: {},
+      referer: 'https://page.example/embed',
+      title: 'Sample',
+    },
+    pageUrl,
+    title: 'Sample',
+    formatHint: 'm3u8',
+    playlistText: text,
+  });
+  expect(init).toHaveBeenCalledTimes(1);
+  expect(init.mock.calls[0][0]).toEqual('https://nas.example/api/jobs/init');
+  const payload = JSON.parse(init.mock.calls[0][1].body);
+  expect(payload.manifest_text).toEqual(text);
+  expect(payload.url).toBeUndefined();
+  expect(transfers).toHaveLength(1);
+  expect(transfers[0].plan.tracks.video.segments[0].url).toEqual(resource);
+  expect(ctx.__eval('_wv2nasUsedDnrSlots.size')).toBe(0);
+});

@@ -1448,6 +1448,9 @@ function deriveTitle(urlInfo, idx) {
   const videoType = (urlInfo.detectedFormat || classifyVideoType(urlInfo.url)).toUpperCase();
   // Prefer page title if NAS-side hasn't normalized; otherwise just videoType + idx.
   // Keep behavior consistent with previous "VIDEO #N" pattern.
+  if (urlInfo.browserPlaylist) {
+    return 'M3U8 · ' + t(settings.useBrowserSide === false ? 'url.enableBrowser' : 'url.browserOnly');
+  }
   return `${videoType} #${idx + 1}`;
 }
 
@@ -1535,7 +1538,7 @@ function normalizeQualityFilter() {
 function shouldOfferManifestValidation() {
   return (!settings || settings.useBrowserSide !== false) && detectedUrls.some(item => {
     const format = (item.detectedFormat || classifyVideoType(item.url) || '').toUpperCase();
-    return !item.directDash && !item.playbackObserved && (format === 'M3U8' || format === 'MPD');
+    return !item.directDash && !item.browserPlaylist && !item.playbackObserved && (format === 'M3U8' || format === 'MPD');
   });
 }
 
@@ -1547,6 +1550,7 @@ function resetManifestValidation() {
 
 function urlInfoRequiresPlayFirst(urlInfo) {
   if (!urlInfo || !urlInfo.url) return false;
+  if (urlInfo.browserPlaylist) return !urlInfo.playbackObserved;
   const browserSideOn = !settings || settings.useBrowserSide !== false;
   if (!browserSideOn) return false;
   // Manifest-less JSON DASH rows already contain the complete, freshly
@@ -1753,10 +1757,11 @@ function renderDetectedUrls(opts) {
     // Trust-CDN button state. Hide entirely when the URL host is an
     // IP literal / single-label / unparseable (gate rejects regardless,
     // so a "trust" action would do nothing useful).
-    const trustSuffix = deriveTrustedCdnSuffix(url);
+    const trustUrl = urlInfo.mediaOrigin || url;
+    const trustSuffix = deriveTrustedCdnSuffix(trustUrl);
     let trustHostLower = null;
     if (trustSuffix) {
-      try { trustHostLower = new URL(url).hostname.toLowerCase(); } catch (_) {}
+      try { trustHostLower = new URL(trustUrl).hostname.toLowerCase(); } catch (_) {}
     }
     const trustAlreadyCovered = trustHostLower && hostMatchesAnyTrustedSuffix(
       trustHostLower, settings && settings.trustedCdnSuffixes,
@@ -1825,7 +1830,7 @@ function renderDetectedUrls(opts) {
             <button class="trust-cdn-btn${trustAlreadyCovered ? ' is-trusted' : ''}"
                     type="button"
                     ${trustAlreadyCovered ? 'disabled aria-pressed="true"' : 'data-action="trust-cdn"'}
-                    data-url="${escapeHtml(url)}"
+                    data-url="${escapeHtml(trustUrl)}"
                     data-suffix="${escapeHtml(trustSuffix)}"
                     aria-label="${escapeHtml(trustAlreadyCovered
                       ? `${trustSuffix} is already in trusted CDNs`
@@ -3209,7 +3214,7 @@ function buildMetaLine(urlInfo) {
   } else if (typeof urlInfo.duration === 'number' && urlInfo.duration > 0) {
     parts.push(formatDuration(urlInfo.duration));
   }
-  const host = urlHost(urlInfo.url);
+  const host = urlHost(urlInfo.mediaOrigin || urlInfo.url);
   if (host) parts.push(host);
   if (!parts.length) return escapeHtml(truncateMid(urlInfo.url, 28));
   return parts.map(p => `<span>${escapeHtml(p)}</span>`)

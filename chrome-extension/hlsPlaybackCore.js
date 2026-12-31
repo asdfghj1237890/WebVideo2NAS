@@ -89,8 +89,14 @@
     }
     return uris.reverse();
   }
+  // A blob is a tab-local playlist ID only. Media requests and aliases
+  // still require HTTP(S), and a blob cannot resolve relative paths.
+  function playlistKey(raw) {
+    if (typeof raw === 'string' && raw.length <= MAX_URL && raw.startsWith('blob:https://')) return raw;
+    return key(raw);
+  }
   function parse(url, text) {
-    const base = key(url);
+    const base = playlistKey(url);
     if (
       !base ||
       typeof text !== 'string' ||
@@ -268,7 +274,7 @@
       return k;
     }
     function canonical(s, url) {
-      return resolve(s, key(url));
+      return resolve(s, playlistKey(url));
     }
     function takeBodyToken(tabId) {
       const now = bodyClock();

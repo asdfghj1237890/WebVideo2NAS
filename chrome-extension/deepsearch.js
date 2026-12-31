@@ -157,6 +157,30 @@
     return 'deep';
   }
 
+  // A player can revoke a playlist blob as soon as it has buffered.
+  // Retain at most two small playlists until the isolated content script
+  // is listening, without putting their contents in the global hit list.
+  let ready = false;
+  let pendingPlaylists = [];
+  window.addEventListener('message', function (event) {
+    if (event.source !== window || event.data?.type !== 'WV2NAS_CONTENT_READY') return;
+    ready = true;
+    for (const item of pendingPlaylists) window.postMessage(item, location.origin);
+    pendingPlaylists = [];
+  });
+
+  async function offerBlobPlaylist(obj, url) {
+    if (!url.startsWith('blob:https://') || !(obj instanceof Blob)
+        || obj instanceof File || obj.size > 2 * 1024 * 1024) return;
+    const item = { type: 'WV2NAS_MANIFEST_DETECTED', url, format: 'm3u8',
+      source: 'createObjectURL', manifestText: await obj.text() };
+    if (ready) window.postMessage(item, location.origin);
+    else {
+      pendingPlaylists.push(item);
+      if (pendingPlaylists.length > 2) pendingPlaylists.shift();
+    }
+  }
+
   var WORKER_SCAN_MAX_DEPTH = 8;
   var WORKER_SCAN_MAX_NODES = 500;
 
@@ -315,9 +339,8 @@
   // Players that hand <video> a blob:URL pointing at a Blob/MediaSource may
   // be staging a manifest there. We can't synchronously read a Blob's bytes
   // (FileReader is async), so we trigger a peek that posts a deep-hit if
-  // the blob begins with a manifest signature. The url itself is also
-  // reported so background.js can correlate even if peek finishes after
-  // the player has already fed the video element.
+  // the blob begins with a manifest signature. For small HLS blobs, also
+  // offer the body to the existing frame-scoped manifest ticket flow.
 
   try {
     var origCreateObjectURL = URL.createObjectURL;
@@ -335,13 +358,7 @@
               head.text().then(function (text) {
                 var fmt = detectFormat(text);
                 if (fmt) {
-                  // Codex review (P2): the `blob:...` URL is
-                  // page-scoped — server-side cannot fetch it, and
-                  // sendToNAS would just bounce off HttpUrl
-                  // validation. Pass null so notifyManifest routes
-                  // to the deep-hit channel; the user gets an
-                  // accurate "stream content present" signal but
-                  // no broken download offer.
+                  if (fmt === 'm3u8') offerBlobPlaylist(obj, url).catch(function () {});
                   notifyManifest(null, fmt, 'createObjectURL');
                 }
               }).catch(function () {});
