@@ -1403,3 +1403,135 @@ it('updates only indexed rows after an extensionless media request', () => {
   expect(()=>onRequest({tabId:7,url:segment,type:'xmlhttprequest'})).not.toThrow();
   expect(ctx.__eval('currentTabUrls[7][0].playbackObserved')).toBe(true);
 });
+
+describe('in-memory HLS', () => {
+  const url = 'blob:https://page.example/abc';
+  const pageUrl = 'https://page.example/watch';
+  const segment = 'https://cdn.page.example/media/a.ts?x=1';
+  const vod = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n' + segment + '\n#EXT-X-ENDLIST\n';
+  function setup() {
+    const chrome = makeChromeStub();
+    chrome.offscreen = { hasDocument: async () => false };
+    let request, navigate;
+    const calls = [];
+    chrome.webRequest.onBeforeRequest.addListener = fn => {
+      request = fn;
+    };
+    chrome.webNavigation.onCommitted.addListener = fn => {
+      navigate = fn;
+    };
+    chrome.runtime.getURL = p => 'chrome-extension://example/' + p;
+    chrome.storage.sync.get = async (keys, cb) =>
+      cb ? cb({}) : { nasEndpoint: 'https://nas.example', apiKey: 'test', useBrowserSide: true };
+    const ctx = loadScriptIntoContext('background.js', {
+      chrome,
+      fetch: async (url, opts) => {
+        calls.push([url, JSON.parse(opts.body)]);
+        return { ok: false, status: 404, json: async () => ({ detail: 'test init' }) };
+      },
+    });
+    const sender = {
+      tab: { id: 7, url: pageUrl, title: 'Sample' },
+      frameId: 2,
+      url: 'https://page.example/embed?private=1#data',
+    };
+    function emit(payload) {
+      let answer;
+      for (const fn of chrome.runtime.__onMessageListeners)
+        fn(payload, sender, a => {
+          answer = a;
+        });
+      return answer;
+    }
+    function offer(text, id = url) {
+      const { bodyTicket } = emit({ action: 'manifestDetected', url: id, format: 'm3u8', bodyOffered: true });
+      emit({ action: 'manifestBody', url: id, ticket: bodyTicket, manifestText: text });
+    }
+    return { ctx, request, navigate, offer, calls, chrome };
+  }
+  it('links a playlist in a subframe to a segment, without sending the blob URL or fetching the page', async () => {
+    const { ctx, request, navigate, offer, calls } = setup();
+    request({ tabId: 7, url: segment, type: 'xmlhttprequest' });
+    offer(vod);
+    const rows = ctx.getSortedUrlsForTabWithOrphans(7, pageUrl);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      browserPlaylist: true,
+      duration: 4,
+      playbackObserved: true,
+      mediaOrigin: 'https://cdn.page.example',
+    });
+    expect(JSON.stringify(rows)).not.toContain('a.ts');
+    expect(ctx.__eval('detectedUrls.size')).toBe(0);
+    ctx.scheduleProbesForRows(rows, 7);
+    expect(calls).toHaveLength(0);
+    const result = await ctx.sendToNAS(url, 'sample', pageUrl, 7);
+    expect(result.success).toBe(false); // Stub returns 404. Never fall back to NAS-direct.
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toEqual('https://nas.example/api/jobs/init');
+    expect(calls[0][1]).toMatchObject({
+      manifest_text: vod,
+      base_url: pageUrl,
+      headers: {},
+      referer: 'https://page.example/',
+    });
+    expect(JSON.stringify(calls)).not.toContain('blob:');
+    navigate({ tabId: 7, frameId: 0 });
+    expect(ctx.getSortedUrlsForTab(7)).toHaveLength(0);
+    expect((await ctx.sendToNAS(url, 'sample', pageUrl, 7)).success).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+  it('only unlocks on a matching segment from the same tab', async () => {
+    const { ctx, request, offer, calls } = setup();
+    offer(vod);
+    request({ tabId: 8, url: segment });
+    request({ tabId: 7, url: segment + '2' });
+    expect(ctx.getSortedUrlsForTab(7)[0].playbackObserved).toBeFalsy();
+    await ctx.sendToNAS(url, 'sample', pageUrl, 7);
+    expect(calls).toHaveLength(0);
+    request({ tabId: 7, url: segment });
+    expect(ctx.getSortedUrlsForTab(7)[0].playbackObserved).toBe(true);
+  });
+  it('rejects relative, encrypted, unbounded and foreign blob sources', () => {
+    const { ctx, offer } = setup();
+    offer(vod.replace(segment, 'x.ts'));
+    offer(vod.replace('#EXTINF:', '#EXT-X-KEY:METHOD=AES-128,URI="key"\n#EXTINF:'));
+    offer(vod.replace('#EXT-X-ENDLIST', ''));
+    offer(vod, 'blob:https://foreign.example/xyz');
+    expect(ctx.getSortedUrlsForTab(7)).toHaveLength(0);
+  });
+  it('does not let a replay change the stored playlist’s playback evidence', () => {
+    const { ctx, offer, request } = setup();
+    offer(vod);
+    offer(vod.replace('a.ts', 'b.ts'));
+    request({ tabId: 7, url: segment.replace('a.ts', 'b.ts') });
+    expect(ctx.getSortedUrlsForTab(7)[0].playbackObserved).toBeFalsy();
+  });
+
+  it('keeps only the most recent two playlists and honors NAS-direct mode', async () => {
+    const { ctx, offer, request, chrome, calls } = setup();
+    for (const suffix of ['1', '2', '3']) offer(vod, url + suffix);
+    expect(ctx.getSortedUrlsForTab(7)).toHaveLength(2);
+    expect(ctx.getDetectedUrlInfo(url + '1', 7)).toBeNull();
+    request({ tabId: 7, url: segment });
+    chrome.storage.sync.get = async () => ({
+      nasEndpoint: 'https://nas.example',
+      apiKey: 'test',
+      useBrowserSide: false,
+    });
+    const result = await ctx.sendToNAS(url + '3', 'sample', pageUrl, 7);
+    expect(result.error).toMatch(/browser-side mode/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('checks every destination before initializing a job', async () => {
+    for (const target of ['https://127.0.0.1/x.ts', 'https://other.example/x.ts']) {
+      const { ctx, offer, request, calls } = setup();
+      offer(vod.replace('#EXT-X-ENDLIST', '#EXTINF:3,\n' + target + '\n#EXT-X-ENDLIST'));
+      request({ tabId: 7, url: segment });
+      const result = await ctx.sendToNAS(url, 'sample', pageUrl, 7);
+      expect(result.success).toBe(false);
+      expect(calls).toHaveLength(0);
+    }
+  });
+});

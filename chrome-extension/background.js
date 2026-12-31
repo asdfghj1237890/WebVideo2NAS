@@ -23,6 +23,60 @@ let currentTabUrlKeys = {};
 const hlsPlaybackTracker = _wv2nasGlobalRoot.WV2NHlsPlayback.createTracker();
 
 const hlsRowsByTab = new Map();
+// Keep the text out of the panel and storage. Dropping a tab's rows
+// also releases its playlists, even if the page has already revoked the URL.
+const browserPlaylists = new WeakMap();
+
+function registerBrowserPlaylist(sender, url, text) {
+  const tabId = sender.tab.id;
+  const page = tryGetUrl(sender.tab.url);
+  if (!page || page.protocol !== 'https:' || page.username || page.password) return;
+  page.hash = '';
+
+  // No network base exists. Only handle standalone, unencrypted VOD
+  // playlists with absolute HTTPS segments. Reject nested requests.
+  const summary = summarizeM3u8(text);
+  if (!summary?.duration || summary.isLive || /<MPD/i.test(text) || !/^#EXT-X-ENDLIST[ \t]*$/m.test(text)) return;
+  let first = null;
+  let count = 0;
+  let needsUri = false;
+  for (const [line] of text.matchAll(/[^\r\n]+/g)) {
+    const ref = line.trim();
+    if (ref.startsWith('#EXTINF:')) {
+      if (needsUri) return;
+      needsUri = true;
+    }
+    if (!ref || ref.startsWith('#')) {
+      if (/^#EXT-X-(KEY|SESSION-KEY|STREAM-INF|I-FRAME-STREAM-INF|MEDIA:|PART:|PRELOAD-HINT|MAP:|DEFINE:)/i.test(ref)) return;
+      continue;
+    }
+    if (!needsUri || ref.length > 8192 || !/^https:\/\//i.test(ref)) return;
+    const media = tryGetUrl(ref);
+    if (!media || media.username || media.password || ++count > _wv2nasGlobalRoot.WV2NHlsPlayback.MAX_REFS) return;
+    if (!first) first = media;
+    needsUri = false;
+  }
+  if (!first || needsUri) return;
+
+  const list = currentTabUrls[tabId] ||= [];
+  const inline = list.filter(row => browserPlaylists.has(row));
+  if (inline.length >= 2) {
+    list.splice(list.indexOf(inline[0]), 1);
+    hlsRowsByTab.get(tabId)?.delete(inline[0].url);
+  }
+  const row = {
+    url, tabId, frameId: sender.frameId, timestamp: Date.now(),
+    pageUrl: page.href, pageTitle: sender.tab.title || '', detectedFormat: 'm3u8',
+    duration: summary.duration, browserPlaylist: true, mediaOrigin: first.origin,
+  };
+  browserPlaylists.set(row, { text, referer: new URL(sender.url).origin + '/' });
+  list.push(row);
+  if (!hlsRowsByTab.has(tabId)) hlsRowsByTab.set(tabId, new Map());
+  hlsRowsByTab.get(tabId).set(url, row);
+  updateBadge(tabId);
+  notifyDetectedUrlsUpdated(tabId);
+}
+
 // A body ticket belongs to the frame that offered the body, for that URL.
 function hlsBodyOwner(sender, url) {
   return `${sender.frameId ?? 0}\n${url}`;
@@ -714,7 +768,7 @@ async function probeVideoMeta(row, tabId) {
 
 function scheduleProbesForRows(rows, tabId) {
   for (const row of rows) {
-    if (row && row.url) probeVideoMeta(row, tabId);
+    if (row && row.url && !row.browserPlaylist) probeVideoMeta(row, tabId);
   }
 }
 
@@ -1917,7 +1971,11 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     const tabUrls = currentTabUrls[tab.id];
     if (tabUrls && tabUrls.length > 0) {
       // Send the best candidate (prefer "now playing" heuristics)
-      const best = getSortedUrlsForTab(tab.id)[0];
+      const best = getSortedUrlsForTab(tab.id).find(row => !row.browserPlaylist);
+      if (!best) {
+        showNotification('Browser playlist', 'Select this stream in the extension panel.');
+        return;
+      }
       sendToNAS(best.url, tab.title, tab.url, tab.id);
     } else {
       showNotification('Error', 'No video URL found on this page');
@@ -2351,6 +2409,29 @@ async function sendToNAS(url, pageTitle, pageUrl, sourceTabId, options = {}) {
     // Clean up title
     title = title.replace(/[<>:"/\\|?*]/g, '').substring(0, 100);
     
+    if (url.startsWith('blob:')) {
+      const playlist = browserPlaylists.get(targetInfo);
+      if (!playlist || !Number.isInteger(sourceTabId) || sourceTabId < 0 ||
+          targetInfo.pageUrl !== pageUrl || getDetectedUrlInfo(url, sourceTabId) !== targetInfo) {
+        throw new Error('Playlist expired. Reload the video page.');
+      }
+      if (!targetInfo.playbackObserved) throw new Error('Play the video to confirm this browser playlist.');
+      if (settings.useBrowserSide === false) throw new Error('Enable browser-side mode for this playlist.');
+
+      // The page URL supplies job history and the trust anchor only. Never
+      // probe the blob, collect page cookies, or fall back to NAS-direct.
+      const requestBody = {
+        url: pageUrl, source_page: pageUrl, referer: playlist.referer,
+        headers: {}, title, output_subdir: settings.nasOutputSubdir?.trim() || undefined,
+      };
+      await runBrowserSideJob({
+        nasEndpoint: settings.nasEndpoint, apiKey: settings.apiKey,
+        requestBody, title, pageUrl, formatHint: 'm3u8',
+        trustedCdnSuffixes: settings.trustedCdnSuffixes, playlistText: playlist.text,
+      });
+      return { success: true, mode: 'browser' };
+    }
+
     let finalHeaders = {};
     let urlToSend = url;
 
@@ -2741,6 +2822,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     const url = request.url;
     const format = String(request.format || '').toLowerCase();
     let bodyTicket = null;
+    if (typeof url === 'string' && url.startsWith('blob:')) {
+      if (userSettings.autoDetect && url.length <= 8192 && url.startsWith('blob:https://')
+          && !/[?#]/.test(url) && format === 'm3u8' && request.bodyOffered === true
+          && sender.url?.startsWith('https://') && safeOrigin(url) === safeOrigin(sender.url)) {
+        bodyTicket = hlsPlaybackTracker.reserveBody(tabId, hlsBodyOwner(sender, url));
+      }
+      sendResponse({ success: true, bodyTicket });
+      return;
+    }
     if (url && format) {
       console.log('Manifest detected by content interception:', url, '->', format);
       const details = {
@@ -2766,17 +2856,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'manifestBody') {
     const tabId = sender.tab?.id;
     const url = request.url;
+    const inline = typeof url === 'string' && url.startsWith('blob:');
     if (
       typeof url === 'string'
+      // Never change the observed segments underneath a stored playlist.
+      && (!inline || (!getDetectedUrlInfo(url, tabId) && safeOrigin(url) === safeOrigin(sender.url)))
       && typeof request.ticket === 'string'
       && typeof request.manifestText === 'string'
       && hlsPlaybackTracker.observeManifest(
-        tabId, url, request.manifestText, request.requestedUrl,
+        tabId, url, request.manifestText, inline ? undefined : request.requestedUrl,
         { id: request.ticket, owner: hlsBodyOwner(sender, url) },
       )
     ) {
+      if (inline) registerBrowserPlaylist(sender, url, request.manifestText);
       applyObservedHlsPlayback(tabId);
-      rememberPageManifestMeta(tabId, [url, request.requestedUrl], request.manifestText);
+      if (!inline) rememberPageManifestMeta(tabId, [url, request.requestedUrl], request.manifestText);
     }
     sendResponse({ success: true });
     return;
@@ -2926,8 +3020,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     // their in-flight chains to SW termination and never reach the NAS.
     const sidepanelUrl = chrome.runtime.getURL
       ? chrome.runtime.getURL('sidepanel.html') : null;
-    const explicitValidation = request.validateUnmatchedManifest === true
-      && !!sidepanelUrl && sender.id === chrome.runtime.id && sender.url === sidepanelUrl;
+    const fromPanel = !!sidepanelUrl && sender.id === chrome.runtime.id && sender.url === sidepanelUrl;
+    const explicitValidation = request.validateUnmatchedManifest === true && fromPanel;
+    if (typeof request.url === 'string' && request.url.startsWith('blob:') && !fromPanel) {
+      sendResponse({ success: false, error: 'Choose this browser playlist in the extension panel.' });
+      return;
+    }
     if (request.validateUnmatchedManifest === true && !explicitValidation) {
       sendResponse({success:false,error:'Playlist validation must be requested from this extension side panel.'});
       return;
@@ -4167,7 +4265,7 @@ async function _wv2nasAbortBrowserJob(nasEndpoint, apiKey, jobId, reason) {
   }
 }
 
-async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, pageUrl, formatHint, trustedCdnSuffixes, requireManifestValidation = false }) {
+async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, pageUrl, formatHint, trustedCdnSuffixes, requireManifestValidation = false, playlistText = null }) {
   // Codex adversarial-review: SW cold-start kicks off
   // `_wv2nasInitRecovery()` which re-reserves DNR slots for surviving
   // offscreen jobs (and re-populates `_wv2nasUsedDnrSlots`). That
@@ -4227,7 +4325,20 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
     // for untrusted hosts so neither header-spoof nor CORS-relax
     // emits.
     const masterTrustAnchor = pageUrl || (requestBody && requestBody.source_page) || null;
-    const phase1Urls = directDash
+    // Inline playlists have no manifest fetch. Validate the frame and
+    // every destination against the real top-level tab before NAS init.
+    if (playlistText) {
+      const origins = new Set([masterTrustAnchor, referer]);
+      for (const [line] of playlistText.matchAll(/[^\r\n]+/g)) {
+        const ref = line.trim();
+        if (ref && !ref.startsWith('#')) origins.add(new URL(ref).origin);
+      }
+      for (const origin of origins) {
+        const check = _wv2nasIsManifestUrlSafeForBrowser(origin, masterTrustAnchor, trustedCdnSuffixes);
+        if (!check.safe) throw new Error('Browser playlist refused: ' + check.reason);
+      }
+    }
+    const phase1Urls = playlistText ? [] : directDash
       ? [directDash.video && directDash.video.url, directDash.audio && directDash.audio.url].filter(Boolean)
       : [requestBody.url];
     const trustedPhase1Urls = [];
@@ -4275,7 +4386,9 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
     // auth headers (Authorization / X-* tokens) along with the fetch.
     // Without (1), variant fetches lack spoofed Referer/Origin/UA and
     // 403. Without (2), header-token-gated manifests 401 before init.
-    const browserFetched = directDash ? null : await _wv2nasFetchManifestInBrowser(
+    const browserFetched = playlistText
+      ? { manifest_text: playlistText, base_url: pageUrl }
+      : directDash ? null : await _wv2nasFetchManifestInBrowser(
       requestBody.url,
       {
         referer,
@@ -4380,7 +4493,8 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
     const initJson = await initResp.json();
     jobId = initJson.job_id;
     const plan = initJson.plan;
-    _wv2nasRefreshSignedPlanUrls(
+    // The page is not a signing authority for an in-memory playlist.
+    if (!playlistText) _wv2nasRefreshSignedPlanUrls(
       plan,
       [
         requestBody.url,
@@ -4421,6 +4535,12 @@ async function runBrowserSideJob({ nasEndpoint, apiKey, requestBody, title, page
     // origins get no DNR rule, so they don't receive captured Referer/
     // Origin/UA and their responses stay unreadable to the extension.
     const segmentUrls = _wv2nasPlanSegmentUrls(plan);
+    if (playlistText) {
+      for (const segment of segmentUrls) {
+        const check = _wv2nasIsManifestUrlSafeForBrowser(segment, masterTrustAnchor, trustedCdnSuffixes);
+        if (!check.safe) throw new Error('Browser segment refused: ' + check.reason);
+      }
+    }
     const trustedBaseForDnr = plan.selected_variant_url || plan.source_url || requestBody.url;
     const trustedSegmentUrls = segmentUrls.filter(
       (u) => _wv2nasIsTrustedSegmentDnrUrl(u, trustedBaseForDnr, trustedCdnSuffixes)

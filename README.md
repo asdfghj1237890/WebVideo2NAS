@@ -69,6 +69,7 @@ This system enables you to:
 ### Chrome Extension
 - ✅ Automatic M3U8, MPD, MP4, and MOV URL detection
 - ✅ Deep manifest interception — detects disguised streams (e.g. `.jpg`-wrapped HLS) via fetch/XHR content inspection
+- ✅ Browser-only HLS playlists created in memory. Play the video first, then send from the side panel with browser mode enabled. Requires a complete, unencrypted media playlist with absolute HTTPS segment URLs.
 - ✅ Manifest-less JSON DASH detection — pairs complete video/audio `.m4s` tracks and keeps each quality selectable
 - ✅ Quality filters appear whenever mixed known resolutions are present, even with six or fewer detected items
 - ✅ One-click send to NAS

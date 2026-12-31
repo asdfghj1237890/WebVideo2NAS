@@ -24,6 +24,8 @@
 2. 一鍵送到 NAS 的 API；HLS/DASH 可由瀏覽器端抓 segment 或 Range chunk 再上傳 staging
 3. NAS 背後的 Worker 下載或 mux（必要時用 FFmpeg）並放到 `/downloads/`（可在 profile 設定子資料夾）
 
+若播放器在記憶體中建立 HLS 播放清單，請啟用瀏覽器模式，先播放影片再從側邊欄傳送。此功能僅支援完整、未加密且所有分段皆使用 HTTPS 絕對網址的媒體播放清單。
+
 ## 📦 安裝（Installation）
 
 **前置需求**：Docker 20.10+、Docker Compose v2、2 GB+ RAM。Chrome 端需能透過 LAN 連到 NAS。

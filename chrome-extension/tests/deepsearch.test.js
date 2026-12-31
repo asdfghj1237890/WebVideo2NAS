@@ -601,3 +601,29 @@ describe('safety: explicitly does NOT hook typed-array constructors', () => {
     expect(Array.prototype.join).toBe(join);
   });
 });
+
+it('retains a complete small HLS blob until the isolated script is ready', async () => {
+  const orig = URL.createObjectURL;
+  const id = 'blob:https://page.example/abc';
+  URL.createObjectURL = vi.fn(() => id);
+  const post = vi.spyOn(window, 'postMessage').mockImplementation(() => {});
+  try {
+    loadDeepsearch();
+    const body = '#EXTM3U\n#EXTINF:2,\nhttps://page.example/1.ts\n#EXT-X-ENDLIST';
+    const obj = new Blob([body]);
+    obj.slice = () => ({ text: async () => body.slice(0, 256) });
+    obj.text = async () => body;
+    expect(URL.createObjectURL(obj)).toEqual(id);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    window.dispatchEvent(
+      new MessageEvent('message', { source: window, data: { type: 'WV2NAS_CONTENT_READY' } }),
+    );
+    expect(post).toHaveBeenCalledWith(
+      expect.objectContaining({ url: id, manifestText: body, format: 'm3u8' }),
+      location.origin,
+    );
+  } finally {
+    post.mockRestore();
+    URL.createObjectURL = orig;
+  }
+});

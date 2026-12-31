@@ -102,6 +102,15 @@ describe('the gate requires playback before explicit manifest validation', () =>
     expect(sent[0].tabId).toBe(42);
     expect(sent[0].validateUnmatchedManifest).toBe(true);
   });
+  it('requires an observed segment for a browser playlist even with manual validation enabled', () => {
+    const ctx = makeCtx();
+    const row = hls({ url: 'blob:https://example.com/abc', browserPlaylist: true });
+    ctx.__eval(`detectedUrls = [${JSON.stringify(row)}]; validateUnmatchedManifests = true`);
+    expect(ctx.shouldOfferManifestValidation()).toBe(false);
+    expect(ctx.urlInfoRequiresPlayFirst(row)).toBe(true);
+    expect(ctx.urlInfoRequiresPlayFirst({ ...row, playbackObserved: true })).toBe(false);
+  });
+
   it('holds a stream nothing has played', () => {
     const ctx = makeCtx();
     withBrowserMode(ctx, true);
